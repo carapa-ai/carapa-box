@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The `egress-proxy-squid` image contains only the shared libraries Squid and its helpers link against (32.5 MB → 23 MB); unused ones such as `readline`, `ncurses` and the package manager's library are no longer copied in.
+
+### Fixed
+
+- The `egress-proxy-squid` image now carries Squid's GPL license text, its third-party notices and a source notice under `/usr/share/licenses/squid/`.
+
 ## [0.2.0] - 2026-12-07
 
 ### Added

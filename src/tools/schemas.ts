@@ -9,7 +9,7 @@ export const SandboxPsSchema = {
 } as const;
 
 export const SandboxStartSchema = {
-    name: z.string().describe("Name of the sandbox stack to start (e.g. 'openclaw', 'example')"),
+    name: z.string().describe("Name of the sandbox stack to start (e.g. 'carapa-bot', 'example')"),
     instance: z.string().regex(/^[a-zA-Z0-9_-]+$/).optional().describe("Instance ID for running multiple copies (e.g., 'user123'). If omitted, uses stack name."),
     env: z.record(z.string(), z.string()).optional().describe("Extra environment variables for lifecycle hooks. Do NOT include secrets - these may be logged."),
     service: z.string().optional().describe("Agent Compose service for relay token registration and the optional project .agent/after-start.sh hook. Defaults to 'agent'; stacks without that service skip the project hook when no service is specified."),

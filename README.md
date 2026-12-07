@@ -253,7 +253,17 @@ docker compose up -d
 bash .agent/skills/setup/scripts/check-controller.sh --url http://127.0.0.1:3100 \
   --token-file "${SECRETS_ROOT}/box/carapa_box_api_token" \
   --admin-token-file "${SECRETS_ROOT}/box/carapa_box_admin_token"
+
+# 10. Build the sandbox image (see stacks/carapa-bot/README.md for harnesses and stack .env),
+#     then start a stack through the running controller on :3100
+bash stacks/carapa-bot/build.sh
+curl -sS -X POST http://127.0.0.1:3100/api/tools/sandbox_start \
+  -H "Authorization: Bearer $(cat "${SECRETS_ROOT}/box/carapa_box_api_token")" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"example"}'
 ```
+
+For the `carapa-bot` stack, configure `stacks/carapa-bot/.env` and install coding harnesses as described in [`stacks/carapa-bot/README.md`](stacks/carapa-bot/README.md), then pass `{"name":"carapa-bot"}` to `/api/tools/sandbox_start`.
 
 Add provider keys as files in `${SECRETS_ROOT}/egress` (for example
 `anthropic_api_key`); `egress-proxy/build.sh` creates empty placeholders for the rest.
@@ -276,7 +286,7 @@ cp config/policies/network-base.example.yaml config/policies/network-base.yaml  
 # 3. Compile security policies (.rego → .wasm)
 bash scripts/compile-policies.sh
 
-# 4. Start the server (HTTP/SSE)
+# 4. Start the server (Streamable HTTP)
 bun run start:http
 ```
 
@@ -324,7 +334,7 @@ Used for local MCP clients that spawn the server as a subprocess:
 bun src/index.ts
 ```
 
-### HTTP/SSE
+### Streamable HTTP
 
 For Docker containers calling the host MCP server:
 
@@ -644,6 +654,8 @@ The proxy listens on ports `3001`, `8881`, `11434` (Ollama) and `12434`, each fo
 
 ## CLI Usage
 
+> **Host mode only:** `bun call` spawns its own local stdio MCP server in host mode and does not reach a running container controller. For container mode, connect an MCP client ([HTTP Usage](#http-usage)) or call the HTTP API (`/api/tools`) on `:3100`.
+
 The project includes a built-in CLI wrapper. You can use full tool names (`sandbox_start`) or shorter aliases (`start`).
 
 ```bash
@@ -653,25 +665,25 @@ The project includes a built-in CLI wrapper. You can use full tool names (`sandb
 bun call list          # alias for sandbox_list
 
 # Start a stack
-bun call start openclaw  # alias for sandbox_start
+bun call start carapa-bot  # alias for sandbox_start
 
 # Status
-bun call status openclaw # alias for sandbox_status
+bun call status carapa-bot # alias for sandbox_status
 
 # Execute a trusted stack override or image-built fallback
 bun call exec carapa-bot agent "carapa-repository-scan /workspace/group 2 node_modules"
 
 # Stop
-bun call stop openclaw
+bun call stop carapa-bot
 
 # Build stack images (CLI only)
-bun call build openclaw
+bun call build carapa-bot
 
 # Stop all running instances (CLI only)
 bun call stop-all
 
 # Start a specific instance
-bun call sandbox_start openclaw -i <instance_name>
+bun call sandbox_start carapa-bot -i <instance_name>
 ```
 
 <details>
@@ -718,7 +730,7 @@ Any network marked as `external: true` in `docker-compose.yml` is automatically 
 Each stack lives in `stacks/<name>/`:
 
 ```
-stacks/openclaw/
+stacks/carapa-bot/
 ├── docker-compose.yml     # Required: compose file
 ├── Dockerfile.*           # Optional: custom images
 ├── .env                   # Optional: environment variables
@@ -991,7 +1003,25 @@ systemctl --user status carapa-box
 
 ## HTTP Usage
 
-The server runs on port `3100` by default. You can connect to it using an MCP client via SSE.
+The server runs on port `3100` by default. You can connect to it using an MCP client via Streamable HTTP.
+
+**Generic MCP client (local host):**
+
+- **URL:** `http://localhost:3100/`
+- **Header:** `Authorization: Bearer <contents of the API token secrets file>`
+
+```json
+{
+  "mcpServers": {
+    "carapa-box": {
+      "url": "http://localhost:3100/",
+      "headers": {
+        "Authorization": "Bearer <contents of the API token secrets file>"
+      }
+    }
+  }
+}
+```
 
 **Connect from an operator container (Docker):**
 Use `http://api-relay:8080/sandbox-relay/` as the MCP server URL. This requires a `sandbox-relay` service entry in a **separate, operator-only** `relay-clients/` config — see [Egress Proxy docs](./docs/api-relay-setup.md). Never give agent sandboxes this route (see [Agent → CarapaBox isolation](#agent--carapabox-isolation)).

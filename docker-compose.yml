@@ -118,7 +118,6 @@ services:
       # Seccomp profiles that Compose projects run by the controller reference
       # through ../security or ../../security; private copies when configured.
       - ${CARAPA_BOX_SECCOMP_DIR:-${CARAPA_BOX_SOURCE_DIR:-.}/security}:/app/security:ro
-      - ${CARAPA_BOX_SOURCE_DIR:-.}/images:/app/images:ro
 
       # Config and environment
       - ${CARAPA_BOX_CONFIG_HOST_DIR:-${CARAPA_BOX_SOURCE_DIR:-.}/config}:/app/config:ro

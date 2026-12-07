@@ -21,6 +21,29 @@ RUN echo "nonroot:x:65532:65532:nonroot:/nonexistent:/sbin/nologin" >> /etc/pass
 RUN mkdir -p /var/log/squid /var/spool/squid /run /etc/squid && \
     chown -R 65532:65532 /var/log/squid /var/spool/squid
 
+# Shared libraries that squid and its helpers link against (ldd), and nothing
+# else from this stage's /usr/lib. cp -L stores each under its soname.
+RUN mkdir -p /tmp/squid-libs && \
+    for f in /usr/sbin/squid /usr/lib/squid/*; do ldd "$f" 2>/dev/null || true; done \
+      | awk '$2 == "=>" && $3 ~ "^/usr/lib/" { print $3 }' | sort -u \
+      | while read -r lib; do cp -L "$lib" /tmp/squid-libs/; done && \
+    test -f /tmp/squid-libs/libssl.so.3 && test -f /tmp/squid-libs/libstdc++.so.6
+
+# Squid is GPL-2.0-or-later. Say which Alpine package the binary came from and
+# where its source is; the license files themselves are copied below.
+RUN pkg="$(apk list -I squid | head -n 1 | cut -d ' ' -f 1)"; \
+    case "$pkg" in squid-[0-9]*) ;; *) echo "cannot read the squid package version" >&2; exit 1 ;; esac; \
+    printf '%s\n' \
+      "This image contains Squid from the Alpine Linux 3.23 package ${pkg}, licensed under" \
+      "the GNU General Public License version 2 or later (COPYING in this folder)." \
+      "CREDITS lists the licenses of third-party code included in Squid." \
+      "" \
+      "Source code:" \
+      "  Squid: https://www.squid-cache.org/Versions/ and https://github.com/squid-cache/squid" \
+      "  Alpine package build: https://gitlab.alpinelinux.org/alpine/aports/-/tree/3.23-stable/main/squid" \
+      "  This image: https://github.com/carapa-ai/carapa-box/blob/main/egress-proxy/Dockerfile.squid" \
+      > /tmp/squid-SOURCE
+
 # ── Runtime stage — DHI distroless Alpine ───────────────────────────────
 # dhi.io/alpine-base:3.23 — pinned 2026-11-21
 FROM dhi.io/alpine-base:3.23@sha256:8a14cb527704fd6325fae6e92e0bc73a3c64b44a83c36a3abb53730c5757cc72
@@ -35,13 +58,17 @@ COPY --from=build /etc/passwd /etc/passwd
 COPY --from=build /etc/group /etc/group
 COPY --from=build /etc/shadow /etc/shadow
 
+# Squid's license (upstream COPYING and CREDITS, Squid 7.6) and source notice
+COPY licenses/squid/ /usr/share/licenses/squid/
+COPY --from=build /tmp/squid-SOURCE /usr/share/licenses/squid/SOURCE
+
 # Copy squid binary and helpers
 COPY --from=build /usr/sbin/squid /usr/sbin/squid
 COPY --from=build /usr/lib/squid/ /usr/lib/squid/
 COPY --from=build /usr/share/squid/ /usr/share/squid/
 
-# Copy shared libraries needed by squid (musl-based, no glibc)
-COPY --from=build /usr/lib/lib*.so* /usr/lib/
+# Copy only the shared libraries squid and its helpers need (musl-based, no glibc)
+COPY --from=build /tmp/squid-libs/ /usr/lib/
 
 # Copy CA certificates for TLS CONNECT tunnels
 COPY --from=build /etc/ssl/certs/ /etc/ssl/certs/
