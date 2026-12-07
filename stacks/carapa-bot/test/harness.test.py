@@ -76,7 +76,7 @@ class HarnessLifecycle(unittest.TestCase):
             with patch.object(host.HarnessStore, 'verify', return_value=alpine):
                 host.HarnessStore(stack).select('image-alpine', 'carapa-harness-live-bbbbbbbbbbbbbbbbbbbbbbbb')
             store = host.HarnessStore(stack, 'debian')
-            self.assertEqual(store.image_ref, 'carapa-bot:0.1.0')
+            self.assertEqual(store.image_ref, 'carapa-bot:' + (STACK / 'VERSION').read_text().strip())
             self.assertEqual(store.current(), first)
             with patch.object(host.HarnessStore, 'verify', return_value=debian):
                 store.select('image-debian', 'carapa-harness-live-cccccccccccccccccccccccc')

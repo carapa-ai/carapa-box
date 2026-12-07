@@ -2,9 +2,10 @@
 
 `Dockerfile.alpine` provides an optional public CarapaBot runtime using the same
 DHI Alpine 3.23 family as CarapaBox. The pinned DHI Node 26 development image
-provides real Node.js; Bun 1.4.4 is copied from the controller's exact pinned DHI
-Bun image. Using the Bun image directly conflicts with Alpine's Node package
-because Bun's package also provides the `node` command.
+provides real Node.js; the newest official musl Bun release is downloaded and
+checked against that release's `SHASUMS256.txt`. Using a Bun base image directly
+conflicts with Alpine's Node package because Bun's package also provides the
+`node` command.
 
 This image follows the public packaging model: embedded CarapaBot commands and
 entrypoint, unprivileged `ubuntu` (1000:1000), and separately installed, read-only
@@ -18,7 +19,7 @@ From this directory on the Docker operator host:
 ./build.sh --alpine
 ```
 
-The default tag is `carapa-bot:0.1.0-alpine`. The command retains the HIGH/CRITICAL
+The default tag is `carapa-bot:<version>-alpine`, where `<version>` is the content of `VERSION`. The command retains the HIGH/CRITICAL
 scan gate. It ignores a Debian image setting in this directory's `.env`; an
 explicit `CARAPA_BOT_IMAGE` environment variable can choose another versioned tag.
 Building does not update harness selections or recreate running containers.
@@ -28,7 +29,7 @@ selection, adding `--stack-dir /path/to/alpine-stack` for a consumer stack.
 Omit harness names to update all installed packages. The same script accepts
 `--debian`; updating one distribution preserves the other selection.
 
-For a separate Alpine stack, set `CARAPA_BOT_IMAGE=carapa-bot:0.1.0-alpine` in that
+For a separate Alpine stack, set `CARAPA_BOT_IMAGE=carapa-bot:<version>-alpine` in that
 stack's `.env`, then install its harnesses using the public operator tool:
 
 ```sh
@@ -63,7 +64,7 @@ archive instead of the glibc archive.
 Run the disposable integration check from this directory:
 
 ```sh
-python3 test/docker-smoke.py --image carapa-bot:0.1.0-alpine \
+python3 test/docker-smoke.py --image carapa-bot:"$(cat VERSION)"-alpine \
   --harness codex --harness pi --harness opencode --harness playwright --browser
 ```
 

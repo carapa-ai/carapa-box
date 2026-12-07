@@ -107,4 +107,29 @@ jq -e '
 ' "$models_file" >/dev/null
 [ "$(stat -c '%a' "$models_file")" = "600" ]
 
+# Invalid Prime templates must warn and continue, leaving existing config files untouched.
+bad_prime_models="$test_home/bad-prime-models.json"
+bad_prime_settings="$test_home/bad-prime-settings.json"
+printf '{"providers": {\n' > "$bad_prime_models"
+printf '{"transport":\n' > "$bad_prime_settings"
+cp "$models_file" "$test_home/prime-models-before.json"
+cp "$settings_file" "$test_home/prime-settings-before.json"
+prime_err="$test_home/prime-template-err.log"
+HOME="$test_home" \
+PRIME_AGENT_CODING_AGENT_DIR="$config_dir" \
+PI_MODELS_TEMPLATE=/nonexistent \
+PRIME_AGENT_MODELS_TEMPLATE="$bad_prime_models" \
+PRIME_AGENT_SETTINGS_TEMPLATE="$bad_prime_settings" \
+OMP_MODELS_TEMPLATE=/nonexistent \
+OMP_SETTINGS_TEMPLATE=/nonexistent \
+OMP_LSP_TEMPLATE=/nonexistent \
+CARAPA_SKIP_LOCAL_RESPONDER=1 \
+  bash "$root/entrypoint.sh" /bin/true 2>"$prime_err"
+grep -F "WARNING:" "$prime_err" | grep -Fq "$bad_prime_models"
+grep -F "WARNING:" "$prime_err" | grep -Fq "$bad_prime_settings"
+cmp -s "$test_home/prime-models-before.json" "$models_file"
+cmp -s "$test_home/prime-settings-before.json" "$settings_file"
+[ -z "$(compgen -G "${config_dir}/.models.json.tmp.*" || true)" ]
+[ -z "$(compgen -G "${config_dir}/.settings.json.tmp.*" || true)" ]
+
 echo "Prime Agent managed model configuration tests passed"

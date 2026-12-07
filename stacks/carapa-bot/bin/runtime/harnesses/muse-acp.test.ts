@@ -60,12 +60,12 @@ test('resets Plan mode every turn and only resends changed model or reasoning', 
 });
 
 test('does not attach a Board MCP server the trusted workspace already declares', () => {
-  const servers = [{ name: 'carapa-board' }, { name: 'other' }];
+  const servers = ['carapa-board', 'other'].map(name => ({ name, type: 'http', url: `http://relay/${name}`, headers: [] }));
   const workspace = join(root, 'workspace-with-mcp');
   mkdirSync(workspace);
   expect(museAcpContract.sessionMcpServers!({ ...context(root), cwd: workspace }, servers)).toEqual(servers);
   writeFileSync(join(workspace, '.mcp.json'), JSON.stringify({ mcpServers: { 'carapa-board': { type: 'http' } } }));
-  expect(museAcpContract.sessionMcpServers!({ ...context(root), cwd: workspace }, servers)).toEqual([{ name: 'other' }]);
+  expect(museAcpContract.sessionMcpServers!({ ...context(root), cwd: workspace }, servers)).toEqual([servers[1]]);
 });
 
 test('records Muse turn usage as fresh input plus cache reads', () => {

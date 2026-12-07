@@ -184,7 +184,7 @@ function writeOverride(path: string, eligible: Rule[], projectInstructions: stri
   lines.push(...renderRules(eligible));
   mkdirSync(dirname(path), { recursive: true });
   atomicWrite(path, `${lines.join('\n').replace(/\n+$/, '')}\n`);
-  excludeFromGit(dirname(path), 'AGENTS.override.md');
+  excludeFromGit(dirname(path), basename(path));
 }
 
 export function generateAgentOverrides(context: RunContext): void {
@@ -195,6 +195,19 @@ export function generateAgentOverrides(context: RunContext): void {
     ? readFileSync(projectInstructionsPath, 'utf8')
     : '';
   writeOverride(join(context.cwd, 'AGENTS.override.md'), eligible, projectInstructions);
+}
+
+/**
+ * Antigravity CLI loads GEMINI.md natively from cwd (alongside AGENTS.md) into
+ * its high-precedence user_rules block, but does not read ~/.agent/rules or
+ * AGENTS.override.md.
+ */
+export function generateGeminiRules(context: RunContext): void {
+  const path = join(context.cwd, 'GEMINI.md');
+  // Folders often keep their own GEMINI.md, usually a link to AGENTS.md. It stays as it is,
+  // and the run starts without the generated rules.
+  if (existsSync(path) && firstLine(path) !== OVERRIDE_MARKER) return;
+  writeOverride(path, eligibleRules(rules(context)), '');
 }
 
 export function generateOmpAlwaysRule(context: RunContext): void {

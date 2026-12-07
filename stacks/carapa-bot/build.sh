@@ -4,6 +4,7 @@
 #
 # Usage:
 #   ./build.sh            — build the versioned public runtime using Docker cache
+#                           (OS packages are upgraded again on a new UTC day)
 #   ./build.sh --alpine   — build the separate DHI Alpine runtime
 #   ./build.sh --no-cache — rebuild the image without Docker cache
 set -e
@@ -55,8 +56,18 @@ echo "════════════════════════�
 echo "  CarapaBot Agent — Build & CVE Scan"
 echo "══════════════════════════════════════════════════════════"
 
+# Use the newest Bun release. Offline, ask for the version already installed.
+BUN_VERSION="$(curl -fsSL --max-time 20 -o /dev/null -w '%{url_effective}' \
+    https://github.com/oven-sh/bun/releases/latest | sed -n 's#.*/tag/bun-v##p')" || BUN_VERSION=""
+if [ -z "$BUN_VERSION" ]; then
+    echo "Warning: could not read the latest Bun release; keeping the installed version." >&2
+    BUN_VERSION="$(docker run --rm --network none --entrypoint /opt/bun/bin/bun \
+        "$IMAGE" --version 2>/dev/null)" || BUN_VERSION=""
+fi
+
 # Build a stable runtime only. This never installs or updates a harness.
-set -- --build-arg "CARAPA_BOT_VERSION=$VERSION"
+OS_REFRESH_DATE="$(date -u +%Y-%m-%d)"
+set -- --build-arg "CARAPA_BOT_VERSION=$VERSION" --build-arg "OS_REFRESH_DATE=$OS_REFRESH_DATE" --build-arg "BUN_VERSION=$BUN_VERSION"
 if [ "$ALPINE" -eq 1 ]; then set -- "$@" -f "$DOCKERFILE"; fi
 if [ "$NO_CACHE" -eq 1 ]; then set -- "$@" --no-cache; fi
 docker build "$@" -t "$IMAGE" .

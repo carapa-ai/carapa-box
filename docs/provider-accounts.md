@@ -47,7 +47,7 @@ An account connected through the box's own Board is stored but never used.
    Box. The relay's existing `RELAY_CLIENTS_DIR` setting refers to its parent.
    They must resolve to the same client configuration files.
 4. Set `PROVIDER_LOGIN_IMAGE` to the trusted public runtime (default
-   `carapa-bot:0.1.0`) and `PROVIDER_LOGIN_HARNESS_VOLUME` to the volume reported
+   `carapa-bot:<version>`, the content of `stacks/carapa-bot/VERSION`) and `PROVIDER_LOGIN_HARNESS_VOLUME` to the volume reported
    by `python3 stacks/carapa-bot/harness.py status`. Install the requested native
    CLIs first; the login worker mounts that volume read-only. Antigravity needs
    `antigravity-acp`. Select a compatible volume again after a runtime upgrade.
@@ -89,7 +89,9 @@ provider for the same scope share that provider's route; see
   with app-server `chatgptDeviceCode` support and device login enabled for the
   account. No localhost forwarding is needed.
 - Claude: open the Claude subscription sign-in URL and paste the authorization
-  code into Board if prompted. Uses `claude auth login --claudeai`, not a
+  code into Board if prompted. Box shows the sign-in link in either form: the
+  long OAuth URL, or the short `claude.ai/oauth/authorize?<link id>` link of
+  newer CLI versions. Uses `claude auth login --claudeai`, not a
   non-refreshable setup-token substitute.
 - Antigravity: approve Google OAuth. On a remote installation, the browser's
   final `http://127.0.0.1:.../` page may fail to load. Paste that **complete URL**
@@ -123,17 +125,72 @@ provider for the same scope share that provider's route; see
   is not kept as rollback material like a replaced login); revoke the old key
   in the provider's console as well. A missing key file fails the request; it
   never falls back to another key.
+- Model lists for API keys: **Anthropic API** (`GET /v1/models?limit=1000`,
+  sending the account's workspace ID when set), **OpenAI API**
+  (`GET /v1/models`) and **Mistral API** (`mistral-eu`, `GET /v1/models` on the
+  EU host) report their models on `GET /api/admin/provider-accounts/models` so
+  Board's model picker can list them without hand-editing the catalog. Accepted
+  limits: OpenAI's list carries no capability data, so Box applies a name filter
+  (`gpt-`, `chatgpt-` and `o<digit>` ids, dropping ids containing `embedding`,
+  `audio`, `realtime`, `transcribe`, `tts`, `image`, `search`, `moderation` or
+  `instruct`) and reports only `id` — an unusually named chat model can be
+  missed and a non-chat model can slip through (Board's catalog can still
+  declare or hide models by hand); Mistral reports only chat-capable models
+  whose id ends in `-latest` (dated models without a `-latest` alias are not
+  reported); a rejected or expired key yields an error entry, so Board shows no
+  models for it; and **Google Gemini API**, **OpenRouter**, **NVIDIA API**,
+  **Mistral Vibe** (`mistral-vibe`) and **Typesafe / Jev** keys report no model
+  list.
 - A GitLab token also names its server (**GitLab URL**, `https://` and no
   path). That host replaces the route's `GITLAB_HOST_URL` for the account's
   scope, so a project can use another GitLab server; Squid must allow that host.
   For the read-only git route (`/gitlab-git/`, see `egress-proxy/README.md`) the
   key also needs the `read_repository` scope.
+  Writing to issues or merge requests (`sandbox_code_host`, see below) needs the `api` scope.
 - A GitHub token names its server too (**GitHub URL**, `https://github.com` or
   a GitHub Enterprise Server). The relay sends `/github/` requests to its REST
   API (`api.github.com`, or `<server>/api/v3` on Enterprise) with
   `Authorization: Bearer`, and `/github-git/` clones to the server itself. A
   fine-grained token needs read access to Issues (issue import) and Contents
   (cloning); a classic token needs `repo` for private repositories.
+  Issue write-back (`sandbox_code_host`) needs fine-grained Issues: read &
+  write; PR mode (`mr_create`, `mr_get`, `mr_comments`) needs fine-grained
+  Pull requests: read & write. A classic token needs `repo` for both.
+- A custom project integration (`scope: "project"`, `provider: "custom"`) may
+  declare an MCP server with the optional `mcpPath`: a route-relative path that
+  starts with `/` and has literal segments only (`/mcp`, or `/` when the base
+  URL is the endpoint; at most 200 characters; GitLab and GitHub reject it).
+  The grant then allows `POST`, `GET` and `DELETE` on exactly that path by
+  itself, without allow rules for it; **Allowed calls** (`allow`) may be empty
+  when an MCP server path is set, and are required otherwise. Any other method
+  or path still needs its own rule (403 otherwise). The agent gets the server
+  automatically: the Claude, Codex and ACP runtimes list the calling project's
+  integrations through the relay's `GET /.mcp-services` before each run and
+  register them under the route name. Saving the integration again replaces
+  `mcpPath`; PATCH does not edit it.
+- `sandbox_code_host` writes to a source issue (`issue_comment`, `issue_close`),
+  opens and reads a merge/pull request (`mr_create`, `mr_get`, `mr_comments`)
+  returns the account's user (`whoami`) and reads one user's repository access
+  (`author_permission`: GitHub `collaborators/{username}/permission`, given
+  `username`; GitLab `members/all/{user_id}`, given the numeric `user_id`; a
+  read-only GET whose raw JSON is returned, and the caller decides), all with
+  the same account matching. `mr_comments` returns one page (100) of discussions on GitLab, and
+  of issue comments, review comments and reviews (three requests) on GitHub. It exists only when `ENABLE_GIT_HOST_WRITE`
+  is set (off by default) and is called by Board over its API-token connection,
+  only for Board's issue write-back and PR/MR mode; sandbox agents never hold the
+  Box token. A token without write scope gets the host's 403 back as an error,
+  with no retry. `sandbox_issues` stays read-only.
+  When the agent container has a GitLab or GitHub project integration for the
+  repository's server, `sandbox_code_host` uses that integration's token
+  instead, but only for a request whose calls all match its allowed calls
+  (the same rules the relay applies). GitLab rules name the project by its
+  numeric id, so Box first reads the project (`GET /api/v4/projects/<path>`)
+  with the integration's token and addresses the request by that id. For
+  issue write-back add `POST /api/v4/projects/<id>/issues/*/notes` (comment)
+  and `PUT /api/v4/projects/<id>/issues/*` (close); on GitHub
+  `POST /repos/<owner>/<repo>/issues/*/comments` and
+  `PATCH /repos/<owner>/<repo>/issues/*`. Any other request, or a failed
+  lookup, uses the ordinary account above.
 - Board's issue import and `sandbox_issues` use these code hosting accounts:
   the account for the repository's server that the relay serves to the
   project's agent container (see the README's issue tracker section). Like
@@ -156,6 +213,19 @@ provider for the same scope share that provider's route; see
   admin key. Each admin key's month-to-date organisation spend is reported per
   account (`apiSpendByAccount`). The shared admin key also replaces the `ANTHROPIC_ADMIN_KEY`
   secret for the default spend (`apiSpend`).
+
+When `PROVIDER_LOGIN_HARNESS_VOLUME` is set and matches a registered stack's
+`.harness/active/selection.json`, `GET /api/admin/provider-accounts` includes
+`loginHarnesses` with `{ "harness": "<package>", "installed": true|false }` for
+each sign-in provider (`anthropic` → `claude`, `codex` → `codex`,
+`antigravity` → `antigravity-acp`, `meta` → `muse`, `xai` → `grok`,
+`cursor` → `cursor`), read fresh from disk on every request so `harness.py`
+installs take effect without restarting Box. When the volume is unset, no
+registered stack selection names it, the file is missing or malformed, or the
+native runner is in use, `loginHarnesses` is omitted and sign-ins proceed as
+before. Starting a sign-in (**Connect**) for a provider known to have
+`installed: false` is refused before creating an attempt or starting a
+container, with a message telling the admin to run `harness.py install <package>`.
 
 Login sessions expire after 15 minutes. Cancel removes only that temporary
 worker/profile; it does not revoke or overwrite an existing account. Native
@@ -410,12 +480,18 @@ that account's usage, so every seat shows its own allowances.
 ## Account models
 
 `GET /api/admin/provider-accounts/models` (Board API token) returns, per managed
-account, the models the subscription currently offers (`id`, and where the
+account, the models currently offered (`id`, and where the
 provider reports them `name`, `contextSize`, `maxOutputTokens`, `reasoning`,
-`defaultReasoning`, `inputs`, `minClientVersion`) for Claude
-(`api.anthropic.com/v1/models`), Codex (`chatgpt.com/backend-api/codex/models`,
-hidden helper models omitted) and Antigravity (the same `fetchAvailableModels`
-call as usage, internal helper models omitted). Grok and
-Muse report an `error`; Board reads their models from the harness instead. The
+`defaultReasoning`, `inputs`, `minClientVersion`) for Claude and Anthropic API
+(`api.anthropic.com/v1/models?limit=1000`, including `reasoning` levels from
+`capabilities.effort`), Codex (`chatgpt.com/backend-api/codex/models`,
+hidden helper models omitted), Antigravity (the same `fetchAvailableModels`
+call as usage, internal helper models omitted), OpenAI API
+(`api.openai.com/v1/models`, name-filtered chat ids only) and Mistral API
+(`api.eu.mistral.ai/v1/models`, chat-capable `-latest` aliases with name,
+context size and vision input). Grok and
+Muse report an `error`; Board reads their models from the harness instead. Other
+API-key accounts (Google, OpenRouter, NVIDIA, Mistral Vibe, Typesafe / Jev, code
+hosts and project integrations) are omitted. The
 same read-only token rules and proxy apply as for usage; lists are cached for 10
-minutes and errors for 60 seconds.
+minutes and errors for 60 seconds, and the key is never returned or logged.

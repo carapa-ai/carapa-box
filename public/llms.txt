@@ -30,6 +30,7 @@ CarapaBox provides isolated Docker-based coding environments for AI agents via t
 - `sandbox_worktree` — Manage git worktrees on the sandbox workspace volume (when `ENABLE_SANDBOX_GIT` is set)
 - `sandbox_branch` — Atomic git branch lifecycle operations for task stage transitions (when `ENABLE_SANDBOX_GIT` is set)
 - `sandbox_issues` — Manage GitHub/GitLab issues; API tokens never enter the sandbox (when `ENABLE_GIT_ISSUES` is set)
+- `sandbox_code_host` — Comment on or close a GitHub/GitLab issue, open and read a merge/pull request and its comments, or check the account (`whoami`) with a write-scope token; tokens never enter the sandbox (when `ENABLE_GIT_HOST_WRITE` is set)
 - `group_list` — List a directory inside a project's group directory on this box
 - `group_read` — Read a file inside a project's group directory on this box
 - `group_write` — Write (atomic) or delete a file inside a project's group directory on this box

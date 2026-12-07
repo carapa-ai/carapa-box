@@ -2,6 +2,7 @@ import { getStacksDir } from './config.js';
 import { execCompose, listProjects } from './compose/client.js';
 import { resolveOwnedProjects } from './utils.js';
 import { nginxProxyEnabled, registerNginxProxyRoute } from './nginx-proxy.js';
+import { reconcileAppPublicationRoutes } from './app-publications.js';
 import { logger } from './logger.js';
 
 /** Recover routes after controller/configuration changes independently of UI polling.
@@ -14,16 +15,23 @@ export function startNginxProxyReconciler() {
         if (running) return;
         running = true;
         try {
-            const projects = await listProjects();
-            for (const project of await resolveOwnedProjects(JSON.parse(projects.stdout), getStacksDir())) {
-                try {
-                    await registerNginxProxyRoute(project.localStackPath, project.name, execCompose);
-                } catch (error) {
-                    logger.warn({ projectName: project.name, err: error }, 'Could not reconcile nginx proxy route');
+            try {
+                const projects = await listProjects();
+                for (const project of await resolveOwnedProjects(JSON.parse(projects.stdout), getStacksDir())) {
+                    try {
+                        await registerNginxProxyRoute(project.localStackPath, project.name, execCompose);
+                    } catch (error) {
+                        logger.warn({ projectName: project.name, err: error }, 'Could not reconcile nginx proxy route');
+                    }
                 }
+            } catch (error) {
+                logger.warn({ err: error }, 'Could not discover nginx proxy projects');
             }
-        } catch (error) {
-            logger.warn({ err: error }, 'Could not discover nginx proxy projects');
+            try {
+                await reconcileAppPublicationRoutes();
+            } catch (error) {
+                logger.warn({ err: error }, 'Could not reconcile app publication nginx routes');
+            }
         } finally {
             running = false;
         }

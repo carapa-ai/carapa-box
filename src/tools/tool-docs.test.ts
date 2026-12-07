@@ -2,7 +2,7 @@ import { describe, it, expect } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { registerTools, toolRegistry } from "./register.js";
+import { registerTools } from "./register.js";
 
 const ROOT = path.resolve(import.meta.dir, "../..");
 const TOOL_SHAPED = /^[a-z][a-z0-9]*(_[a-z0-9]+)+$/;
@@ -33,22 +33,24 @@ export function compareToolDocs(registered: Iterable<string>, documented: Iterab
 }
 
 // Tools that register only under an env flag; enabled below so they are checked too.
-const CONDITIONAL_ENV = ["ENABLE_SANDBOX_GIT", "ENABLE_GIT_ISSUES"];
+const CONDITIONAL_ENV = ["ENABLE_SANDBOX_GIT", "ENABLE_GIT_ISSUES", "ENABLE_GIT_HOST_WRITE"];
 
 function registeredToolNames(): string[] {
     const saved = CONDITIONAL_ENV.map((k) => [k, process.env[k]] as const);
     for (const k of CONDITIONAL_ENV) process.env[k] = "true";
     try {
-        // Only tool() is called during registration; a no-op stands in for the MCP server.
-        const fake = { tool: () => undefined } as unknown as McpServer;
+        // Only tool() is called during registration; it records each name. The shared
+        // toolRegistry is not read: other test files add mock tools to it.
+        const names: string[] = [];
+        const fake = { tool: (name: string) => { names.push(name); } } as unknown as McpServer;
         registerTools(fake, true);
+        return names;
     } finally {
         for (const [k, v] of saved) {
             if (v === undefined) delete process.env[k];
             else process.env[k] = v;
         }
     }
-    return [...toolRegistry.keys()];
 }
 
 describe("compareToolDocs", () => {

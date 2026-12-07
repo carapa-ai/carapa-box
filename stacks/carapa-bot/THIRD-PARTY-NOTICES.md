@@ -51,7 +51,7 @@ System packages and their dependencies retain their individual licenses. Debian
 package notices are available under `/usr/share/doc/<package>/copyright` where
 provided by the package; common license texts are in `/usr/share/common-licenses/`.
 For Alpine, package license declarations remain in `/lib/apk/db/installed`.
-The Alpine image copies Bun 1.4.2 from CarapaBox's pinned DHI Bun image; its upstream
+The Alpine image includes the official musl Bun release; its upstream
 license and bundled-component notices are retained in
 `/usr/share/licenses/carapa-bot/Bun-LICENSE` (from that release's `LICENSE.md`).
 

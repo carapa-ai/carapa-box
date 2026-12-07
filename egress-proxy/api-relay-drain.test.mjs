@@ -34,7 +34,7 @@ fs.writeFileSync(path.join(dir, 'default.json'), JSON.stringify({ providers: {},
 const hang = process.env.HANG === '1';
 const relay = startApiRelay({
   port: 0, host: '127.0.0.1', clientsDir: dir,
-  env: { HTTP_PROXY: 'http://127.0.0.1:1', OPENROUTER_API_KEY: 'k', SNI_BRIDGE_PORT: '0', RELAY_DRAIN_TIMEOUT_MS: process.env.RELAY_DRAIN_TIMEOUT_MS },
+  env: { HTTP_PROXY: 'http://127.0.0.1:1', OPENROUTER_API_KEY: 'k', SNI_BRIDGE_PORT: '0', RELAY_DRAIN_TIMEOUT_MS: process.env.RELAY_DRAIN_TIMEOUT_MS, RELAY_STOP_DRAIN_TIMEOUT_MS: process.env.RELAY_STOP_DRAIN_TIMEOUT_MS },
   externalRequest: async () => {
     const up = new Readable({ read() {} });
     up.statusCode = 200; up.headers = { 'content-type': 'text/plain' };
@@ -94,7 +94,8 @@ test('SIGTERM with nothing in flight exits within ~1s', async () => {
   assert.ok(h.exitedAt - t0 < 1000);
 });
 
-test('new connections are refused after SIGTERM and /_inflight reports draining', async () => {
+// Spawns a relay child; under the full suite's load it can need more than the 5s default.
+test('new connections are refused after SIGTERM and /_inflight reports draining', { timeout: 30_000 }, async () => {
   const h = spawnHarness(HARNESS, {});
   const port = await h.ready();
   const { done } = await startStream(port, '/openrouter/stream');
@@ -138,8 +139,8 @@ test('/_inflight returns 403 from a non-loopback address', () => {
   for (const ok of ['127.0.0.1', '::1', '::ffff:127.0.0.1']) assert.equal(run(ok).status, 200);
 });
 
-test('drain cap exits after RELAY_DRAIN_TIMEOUT_MS with a hung request', async () => {
-  const h = spawnHarness(HARNESS, { HANG: '1', RELAY_DRAIN_TIMEOUT_MS: '400' });
+test('SIGTERM drain cap is RELAY_STOP_DRAIN_TIMEOUT_MS: a hung request is cut after it', async () => {
+  const h = spawnHarness(HARNESS, { HANG: '1', RELAY_STOP_DRAIN_TIMEOUT_MS: '400' });
   const port = await h.ready();
   await startStream(port, '/openrouter/stream');
   const t0 = Date.now();
@@ -148,6 +149,19 @@ test('drain cap exits after RELAY_DRAIN_TIMEOUT_MS with a hung request', async (
   assert.equal(exit.code, 0);
   assert.ok(h.exitedAt - t0 >= 350 && h.exitedAt - t0 < 3000);
   assert.match(h.out, /\[drain\] timeout after 400ms, inflight=1/);
+});
+
+test('SIGTERM ignores RELAY_DRAIN_TIMEOUT_MS (the reload cap) and uses the 60 s stop default', async () => {
+  const h = spawnHarness(HARNESS, { HANG: '1', RELAY_DRAIN_TIMEOUT_MS: '400' });
+  const port = await h.ready();
+  await startStream(port, '/openrouter/stream');
+  h.child.kill('SIGTERM');
+  await sleep(1500);
+  assert.equal(h.exit, null, 'relay exited at the reload cap while stopping');
+  assert.match(h.out, /\[drain\] start inflight=1/);
+  assert.doesNotMatch(h.out, /\[drain\] timeout/);
+  h.child.kill('SIGKILL');
+  await h.exited;
 });
 
 
@@ -189,8 +203,8 @@ test('a drain keeps accepted connections that have not sent a request, a pipelin
   assert.equal((await h.exited).code, 0);
 });
 
-test('a request that arrives from an accepted connection during an idle drain still obeys RELAY_DRAIN_TIMEOUT_MS', async () => {
-  const h = spawnHarness(HARNESS, { HANG: '1', RELAY_DRAIN_TIMEOUT_MS: '400' }, 'node');
+test('a request that arrives from an accepted connection during an idle drain still obeys the stop cap', async () => {
+  const h = spawnHarness(HARNESS, { HANG: '1', RELAY_STOP_DRAIN_TIMEOUT_MS: '400' }, 'node');
   const port = await h.ready();
   const client = openSocket(port);
   await acceptedConnections(h, 1);

@@ -5,7 +5,7 @@ include:
 
 services:
   agent:
-    image: ${CARAPA_BOT_IMAGE:-carapa-bot:0.1.0}
+    image: ${CARAPA_BOT_IMAGE:-carapa-bot:0.2.0}
     pull_policy: never
     networks:
       agent_egress:
@@ -154,6 +154,10 @@ services:
       # Each appears at /workspace/<EXTRA_MOUNT_N_NAME>; CarapaBoard picks a
       # conflict-free name and CarapaBox validates it and the source path. An
       # unset slot mounts the empty stack folder at a hidden path.
+      # PROJECT_MOUNTS adds any number of further read-only folders at
+      # /workspace/projects/<name>. They are not declared here: CarapaBox
+      # generates them into a Compose file for this service on every
+      # sandbox_start (docs/mount-allowlist.md).
       - type: volume
         source: mount_extra_1
         target: /workspace/${EXTRA_MOUNT_1_NAME:-.unused-1}

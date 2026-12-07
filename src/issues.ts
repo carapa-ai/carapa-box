@@ -100,6 +100,9 @@ function addPaginationParams(query: URLSearchParams, params: IssueParams): void 
     query.set("per_page", String(params.per_page || 20));
 }
 
+export const GITHUB_HEADERS = `-H "Authorization: Bearer $ISSUE_TOKEN" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28"`;
+export const GITLAB_HEADERS = `-H "PRIVATE-TOKEN: $ISSUE_TOKEN" -H "Content-Type: application/json"`;
+
 function curlGet(headers: string, url: string): string {
     return `curl -s -w '\\n%{http_code}' ${headers} ${shellQuote(url)}`;
 }
@@ -116,7 +119,7 @@ export function buildCurlCommand(config: IssueConfig, params: IssueParams): stri
 
 function buildGitHubCurl(config: IssueConfig, params: IssueParams): string {
     const base = `${config.apiUrl}/repos/${config.repo}`;
-    const headers = `-H "Authorization: Bearer $ISSUE_TOKEN" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28"`;
+    const headers = GITHUB_HEADERS;
     const state = (s?: string) => (s === "closed" || s === "all" ? s : "open");
 
     switch (params.action) {
@@ -143,7 +146,7 @@ function buildGitHubCurl(config: IssueConfig, params: IssueParams): string {
 function buildGitLabCurl(config: IssueConfig, params: IssueParams): string {
     const encodedRepo = encodeURIComponent(config.repo);
     const base = `${config.apiUrl}/api/v4/projects/${encodedRepo}`;
-    const headers = `-H "PRIVATE-TOKEN: $ISSUE_TOKEN" -H "Content-Type: application/json"`;
+    const headers = GITLAB_HEADERS;
 
     // GitLab uses different state names for filtering
     const mapState = (s?: string) => (s === "closed" || s === "all" ? s : "opened");

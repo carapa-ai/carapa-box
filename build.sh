@@ -16,9 +16,26 @@ COMPOSE=(docker compose)
 if [[ -n "${CARAPA_BOX_DEPLOY_DIR:-}" ]]; then
     COMPOSE+=(-f "$CARAPA_BOX_DEPLOY_DIR/docker-compose.yml")
 fi
+# Compose requires the .env its carapa-box service lists as env_file. Fail now
+# with the fix instead of midway through the build with a JSON traceback.
+if [[ -n "${CARAPA_BOX_DEPLOY_DIR:-}" ]]; then
+    BOX_ENV_FILE="$CARAPA_BOX_DEPLOY_DIR/.env"
+else
+    BOX_ENV_FILE="$STACK_DIR/.env"
+fi
+if [[ ! -f "$BOX_ENV_FILE" ]]; then
+    echo "Missing $BOX_ENV_FILE (the carapa-box service reads it)." >&2
+    echo "Either:" >&2
+    echo "  - run bin/quick-install.sh (keeps the .env in a private deploy dir), or" >&2
+    echo "  - point CARAPA_BOX_DEPLOY_DIR at an existing deploy dir holding docker-compose.yml and .env, or" >&2
+    echo "  - for a plain checkout: cp .env.example .env and edit it." >&2
+    exit 1
+fi
 # Host source of a carapa-box mount target, as resolved by Compose.
 compose_mount() {
-    "${COMPOSE[@]}" config --format json | python3 -c 'import json,sys; c=json.load(sys.stdin); print(next(v["source"] for v in c["services"]["carapa-box"]["volumes"] if v["target"] == sys.argv[1]))' "$1"
+    local config
+    config="$("${COMPOSE[@]}" config --format json)" || return 1
+    python3 -c 'import json,sys; c=json.load(sys.stdin); print(next(v["source"] for v in c["services"]["carapa-box"]["volumes"] if v["target"] == sys.argv[1]))' "$1" <<< "$config"
 }
 
 echo "══════════════════════════════════════════════════════════"

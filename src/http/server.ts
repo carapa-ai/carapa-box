@@ -1,5 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
+import { isLegacyRequest } from "@modelcontextprotocol/server";
 import * as z from "zod";
 import path from "node:path";
 import fs from "node:fs";
@@ -10,14 +11,14 @@ import { handleAdminApi } from "./admin.js";
 import { handleAttach, handleExec, handleResize, handleDetach } from "./tmux.js";
 import { jsonCors } from "./tmux-wire.js";
 import { toolRegistry, registerTools } from "../tools/register.js";
-import { reconnectProxyToAllAgentNetworks } from "../compose/client.js";
-import { scheduleNetworkPolicyReload } from "../network-policy.js";
-import { resumeProjectStartup } from "../compose/project-startup.js";
+import { createDockerEventsWatcher } from "./docker-events-watcher.js";
 import { handleBrowserRequest } from './browser.js';
 import { logger } from "../logger.js";
-import { readBuildInfo, type BuildInfo } from "./build-info.js";
+import { BOX_VERSION, readBuildInfo, type BuildInfo } from "./build-info.js";
+import { MCP_MAX_REQUEST_BODY_BYTES, modernMcpHandler } from "./mcp-2026.js";
 
-// One McpServer + transport per session, keyed by mcp-session-id.
+// 2025 lane: one McpServer + transport per session, keyed by mcp-session-id.
+// 2026-07-28 requests are stateless and never enter this map (see mcp-2026.ts).
 const MAX_SESSIONS = 100;
 const SESSION_TTL_MS = 30 * 60 * 1000; // 30 minutes
 export const activeSessions = new Map<string, { transport: WebStandardStreamableHTTPServerTransport; server: McpServer; lastActive: number }>();
@@ -140,7 +141,7 @@ export async function createSession(): Promise<{ transport: WebStandardStreamabl
     });
     const server = new McpServer({
         name: "carapa-box",
-        version: "0.1.0",
+        version: BOX_VERSION,
         description: "CarapaBox - Manages isolated Docker-based coding environments.",
     }, { capabilities: { logging: {} } });
     // Pass updateRegistry=false: registry entries must stay bound to _registryServer
@@ -209,6 +210,24 @@ export function setBunServer(server: typeof _bunServer): void {
     memoryStatsInterval.unref();
 }
 
+/** Add the CORS headers to an MCP response, copying it if its headers are immutable. */
+function withMcpCors(response: Response): Response {
+    try {
+        response.headers.set("Access-Control-Allow-Origin", "*");
+        response.headers.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+        return response;
+    } catch {
+        const newHeaders = new Headers(response.headers);
+        newHeaders.set("Access-Control-Allow-Origin", "*");
+        newHeaders.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+        return new Response(response.body, {
+            status: response.status,
+            statusText: response.statusText,
+            headers: newHeaders,
+        });
+    }
+}
+
 export async function handleBunRequest(req: Request): Promise<Response> {
     const url = new URL(req.url);
     const method = req.method;
@@ -261,7 +280,7 @@ export async function handleBunRequest(req: Request): Promise<Response> {
             headers: {
                 "Access-Control-Allow-Origin": "*",
                 "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-                "Access-Control-Allow-Headers": requestedHeaders || "Content-Type, Authorization, Mcp-Session-Id, Mcp-Protocol-Version",
+                "Access-Control-Allow-Headers": requestedHeaders || "Content-Type, Authorization, Mcp-Session-Id, Mcp-Protocol-Version, Mcp-Method, Mcp-Name",
                 "Access-Control-Max-Age": "86400",
             }
         });
@@ -290,7 +309,10 @@ export async function handleBunRequest(req: Request): Promise<Response> {
         (url.pathname === "/api/admin/mcp-connections/login" && method === "POST") ||
         (/^\/api\/admin\/mcp-connections\/login\/[a-f0-9-]{36}\/complete$/.test(url.pathname) && method === "POST") ||
         (/^\/api\/admin\/mcp-connections\/login\/[a-f0-9-]{36}$/.test(url.pathname) && method === "DELETE") ||
-        (url.pathname === "/api/admin/mcp-connections/revoke" && method === "POST");
+        (url.pathname === "/api/admin/mcp-connections/revoke" && method === "POST") ||
+        (url.pathname === "/api/admin/mcp-connections/app-view" && method === "POST") ||
+        (url.pathname === "/api/admin/mcp-connections/app-tool-call" && method === "POST") ||
+        (/^\/api\/admin\/mcp-connections\/services\/[^/]+$/.test(url.pathname) && ["PUT", "DELETE"].includes(method));
 
     // All other admin access requires a distinct, explicitly configured credential.
     if (url.pathname.startsWith("/api/admin/")) {
@@ -435,8 +457,13 @@ export async function handleBunRequest(req: Request): Promise<Response> {
         return response;
     }
 
-    // 4. Handle MCP Request
+    // 4. Handle MCP Request. Auth ran above; the era is decided per request.
     try {
+        // 2026-07-28: stateless, no session map, GET stream or Accept workaround.
+        if (!(await isLegacyRequest(req, undefined, { maxRequestBodySize: MCP_MAX_REQUEST_BODY_BYTES }))) {
+            return withMcpCors(await modernMcpHandler.fetch(req));
+        }
+
         // Prune stale sessions on every request so sessions that never explicitly
         // close are still cleaned up based on TTL and MAX_SESSIONS bounds.
         pruneStaleSessions();
@@ -512,103 +539,20 @@ export async function handleBunRequest(req: Request): Promise<Response> {
             logger.info({ ...reqLogContext, newSessionId: transport.sessionId, activeSessions: activeSessions.size }, "session created");
         }
 
-        // We must add CORS. If the response headers are immutable, we might need a shallow copy.
-        try {
-            response.headers.set("Access-Control-Allow-Origin", "*");
-            response.headers.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-        } catch (e) {
-            const newHeaders = new Headers(response.headers);
-            newHeaders.set("Access-Control-Allow-Origin", "*");
-            newHeaders.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-            return new Response(response.body, {
-                status: response.status,
-                statusText: response.statusText,
-                headers: newHeaders
-            });
-        }
+        const corsResponse = withMcpCors(response);
+        logger.info({ ...reqLogContext, status: corsResponse.status, rss: Math.round(process.memoryUsage().rss / 1024 / 1024) + "MB" }, "request completed");
 
-        logger.info({ ...reqLogContext, status: response.status, rss: Math.round(process.memoryUsage().rss / 1024 / 1024) + "MB" }, "request completed");
-
-        return response;
+        return corsResponse;
     } catch (err) {
         logger.error({ err, method, path: url.pathname, rss: Math.round(process.memoryUsage().rss / 1024 / 1024) + "MB" }, "[HTTP] Internal error handling request");
         return jsonCors({ error: String(err), code: "INTERNAL_ERROR" }, 500);
     }
 }
 
-// Current watcher handle — used to kill the old process before spawning a new one.
-let _watcherProc: Bun.Subprocess<"ignore", "pipe", "ignore"> | null = null;
+const dockerEventsWatcher = createDockerEventsWatcher();
 
 export function watchProxyContainerRestarts(): void {
-    // Kill any previous watcher to prevent duplicate docker events processes.
-    if (_watcherProc) {
-        try { _watcherProc.stdout.cancel(); } catch { /* already closed */ }
-        try { _watcherProc.kill("SIGTERM"); } catch { /* already exited */ }
-    }
-
-    // NOTE: These container names assume the Compose project name is "egress-proxy"
-    const proxyNames = new Set([
-        "egress-proxy-squid-1",
-        "egress-proxy-api-relay-1",
-        "egress-proxy-llama-proxy-1",
-    ]);
-
-    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
-
-    const proc = Bun.spawn([
-        "docker", "events", "--filter", "event=start",
-        "--filter", "type=container",
-        "--format", '{{.Actor.Attributes.name}} {{index .Actor.Attributes "com.docker.compose.project"}}',
-    ], {
-        stdout: "pipe",
-        stderr: "ignore",
-    });
-
-    _watcherProc = proc;
-
-    const reader = proc.stdout.getReader();
-    const decoder = new TextDecoder();
-    let pending = "";
-    (async () => {
-        try {
-            while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                if (value) {
-                    const lines = (pending + decoder.decode(value, { stream: true })).split("\n");
-                    pending = lines.pop() ?? "";
-                    for (const line of lines) {
-                        const [name = "", project = ""] = line.trim().split(" ");
-                        // Docker restarted a sandbox by itself (reboot, OOM): rerun its project hook.
-                        if (project) void resumeProjectStartup(project);
-                        if (proxyNames.has(name)) {
-                            // Debounce — all 3 proxies restart close together, one reconnect covers all
-                            if (debounceTimer) clearTimeout(debounceTimer);
-                            debounceTimer = setTimeout(async () => {
-                                logger.info("[HTTP] Proxy restart detected, reconnecting networks...");
-                                try {
-                                    await reconnectProxyToAllAgentNetworks();
-                                    // api-relay may have a new IP: refresh squid relay_src
-                                    scheduleNetworkPolicyReload();
-                                } catch (err) {
-                                    logger.error({ err }, "[HTTP] Proxy reconnect after restart failed");
-                                }
-                            }, 2000);
-                        }
-                    }
-                }
-            }
-        } catch (err) {
-            logger.error({ err }, "[HTTP] Proxy watcher stream error");
-        } finally {
-            reader.releaseLock();
-        }
-    })();
-
-    proc.exited.then((code) => {
-        logger.warn({ code }, "Docker events watcher exited, restarting in 5s");
-        setTimeout(watchProxyContainerRestarts, 5000);
-    });
+    dockerEventsWatcher.start();
 }
 
 // Periodic cleanup safety net — prunes stale sessions every minute regardless of

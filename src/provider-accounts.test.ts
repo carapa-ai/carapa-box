@@ -4,7 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
-import { ProviderAccounts } from './provider-accounts.js';
+import { ProviderAccountError, ProviderAccounts } from './provider-accounts.js';
 import { isMountPathAllowed } from './security.js';
 import { handleBunRequest } from './http/server.js';
 // @ts-ignore -- standalone relay modules
@@ -12,7 +12,7 @@ import { anthropicAdminKeys, applyProviderAccounts, readAccountRegistry } from '
 // @ts-ignore -- shared encryption at rest
 import { configureCredentialSealing } from '../egress-proxy/api-relay/credential-crypto.mjs';
 // @ts-ignore -- production callback validator
-import { authorization, validateCallback } from '../egress-proxy/provider-login/worker.mjs';
+import { antigravityResponse, authorization, validateCallback } from '../egress-proxy/provider-login/worker.mjs';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'provider-account-test-'));
 afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -163,6 +163,37 @@ test('login survives controller recreation, imports atomically and never exposes
 test('callback routing rejects SSRF, stale state, duplicate parameters, and repeated submissions', async () => {
   const claude = 'https://claude.com/cai/oauth/authorize?' + new URLSearchParams({ state: 'test-state', redirect_uri: 'https://platform.claude.com/oauth/code/callback', response_type: 'code' });
   expect(authorization('anthropic', claude).state).toBe('test-state');
+  const claudeShort = 'https://claude.ai/oauth/authorize?z--EXAMPLEexampleEXAMPLEexampleEXAMPLEexample';
+  expect(authorization('anthropic', claudeShort)).toEqual({ url: claudeShort });
+  expect(authorization('anthropic', 'https://claude.ai/oauth/authorize?' + 'a'.repeat(20))).toEqual({ url: 'https://claude.ai/oauth/authorize?' + 'a'.repeat(20) });
+  expect(authorization('anthropic', 'https://claude.ai/oauth/authorize?' + 'a'.repeat(128))).toEqual({ url: 'https://claude.ai/oauth/authorize?' + 'a'.repeat(128) });
+  for (const bad of [
+    claudeShort.replace('claude.ai', 'claude.com'),
+    claudeShort.replace('claude.ai', 'platform.claude.com'),
+    claudeShort.replace('claude.ai', 'example.com'),
+    claudeShort.replace('/oauth/authorize', '/cai/oauth/authorize'),
+    claudeShort.replace('/oauth/authorize', '/oauth/authorize/x'),
+    claudeShort + '=1',
+    claudeShort + '=',
+    claudeShort + '&extra=1',
+    'https://claude.ai/oauth/authorize?' + 'a'.repeat(19),
+    'https://claude.ai/oauth/authorize?' + 'a'.repeat(129),
+    'https://claude.ai/oauth/authorize?',
+    'https://claude.ai/oauth/authorize',
+    claudeShort + '%2F',
+    claudeShort + '.x',
+    claudeShort.replace('https:', 'http:'),
+    claudeShort.replace('claude.ai', 'claude.ai:8443'),
+    claudeShort.replace('claude.ai', 'claude.ai:443'),
+    claudeShort.replace('https://', 'https://user@'),
+    claudeShort + '#frag',
+    claudeShort + '#',
+  ]) {
+    expect(() => authorization('anthropic', bad)).toThrow();
+  }
+  for (const other of ['codex', 'antigravity', 'meta', 'xai', 'cursor']) {
+    expect(() => authorization(other, claudeShort)).toThrow();
+  }
   const redirect = 'http://127.0.0.1:12345/';
   const url = 'https://accounts.google.com/o/oauth2/v2/auth?' + new URLSearchParams({ state: 'test-state', redirect_uri: redirect, response_type: 'code' });
   const auth = authorization('antigravity', url);
@@ -172,6 +203,18 @@ test('callback routing rejects SSRF, stale state, duplicate parameters, and repe
     expect(() => validateCallback(auth, bad)).toThrow();
   }
   expect(() => authorization('antigravity', url.replace('accounts.google.com', 'example.com'))).toThrow();
+  // Antigravity CLI 1.5: /o/oauth2/auth with Google's fixed callback page, whose URL the user pastes.
+  const page = 'https://antigravity.google/oauth-callback';
+  const cli = 'https://accounts.google.com/o/oauth2/auth?' + new URLSearchParams({ client_id: 'c', state: 'cli-state', redirect_uri: page, response_type: 'code' });
+  const cliAuth = authorization('antigravity', cli);
+  expect(validateCallback(cliAuth, page + '?state=cli-state&code=4/x&scope=openid').hostname).toBe('antigravity.google');
+  for (const bad of [page.replace('antigravity.google', 'antigravity.google.example') + '?state=cli-state&code=x',
+    page + '?state=other&code=x', page + '/x?state=cli-state&code=x', page + '?state=cli-state&error=access_denied&code=x']) {
+    expect(() => validateCallback(cliAuth, bad)).toThrow();
+  }
+  for (const redirect of ['https://example.com/oauth-callback', page + '?x=1', 'http://antigravity.google/oauth-callback']) {
+    expect(() => authorization('antigravity', cli.replace(encodeURIComponent(page), encodeURIComponent(redirect)))).toThrow();
+  }
   const meta = 'https://auth.meta.com/oauth/device/?code=ABCD-1234';
   expect(authorization('meta', meta)).toEqual({ url: meta, userCode: 'ABCD-1234' });
   for (const bad of [meta.replace('auth.meta.com', 'auth.meta.com.example.org'), meta + '&redirect=https://example.org',
@@ -199,6 +242,25 @@ test('callback routing rejects SSRF, stale state, duplicate parameters, and repe
   await expect(f.manager.complete(id, callback)).rejects.toThrow();
   await expect(f.manager.cancel('../credentials')).rejects.toThrow();
   await f.manager.cancel(id);
+  const claudeLogin = await f.manager.start({ provider: 'anthropic', scope: 'shared', label: 'Claude' });
+  save(path.join(f.directory, 'attempts', claudeLogin.id, 'profile', 'status.json'), { state: 'waiting', authorizationUrl: claudeShort, input: 'code' });
+  expect((await f.manager.list()).logins.find(l => l.id === claudeLogin.id)).toMatchObject({ state: 'waiting', authorizationUrl: claudeShort, input: 'code' });
+  await f.manager.cancel(claudeLogin.id);
+  // CLI 1.5: the landing page address or the bare code shown there; a second Connect is refused while one is open.
+  const google = await f.manager.start({ provider: 'antigravity', scope: 'shared', label: 'pro' });
+  await expect(f.manager.start({ provider: 'antigravity', scope: 'shared', label: 'pro ' })).rejects.toThrow('already open');
+  save(path.join(f.directory, 'attempts', google.id, 'profile', 'status.json'), { state: 'waiting', authorizationUrl: cli, input: 'callback' });
+  await expect(f.manager.complete(google.id, 'has spaces in it')).rejects.toThrow();
+  await expect(f.manager.complete(google.id, page + '?state=other&code=4/x')).rejects.toThrow();
+  await f.manager.complete(google.id, ' 4/0AbCdEf-ghIJ_kl.mn ');
+  expect(JSON.parse(fs.readFileSync(path.join(f.directory, 'attempts', google.id, 'profile', 'input.json'), 'utf8')).value).toBe(' 4/0AbCdEf-ghIJ_kl.mn ');
+  await f.manager.cancel(google.id);
+  const again = await f.manager.start({ provider: 'antigravity', scope: 'shared', label: 'pro' });
+  await f.manager.cancel(again.id);
+  expect(antigravityResponse(cliAuth, page + '?state=cli-state&code=4/x')).toBe(page + '?state=cli-state&code=4/x');
+  expect(antigravityResponse(cliAuth, '4/0AbCdEf-ghIJ')).toBe('4/0AbCdEf-ghIJ');
+  // The old loopback flow still requires its full callback URL.
+  expect(() => antigravityResponse(auth, '4/0AbCdEf-ghIJ')).toThrow();
 });
 
 async function completed(f: ReturnType<typeof fixture>, input: any, result: unknown) {
@@ -601,6 +663,17 @@ test('a custom integration takes a manual expiry by PATCH, set and cleared', asy
   expect(readAccountRegistry(f.directory)[0]).not.toHaveProperty('expiresAt');
 });
 
+test('a custom integration cannot take the name of an admin-managed MCP service', async () => {
+  const f = fixture('integration-mcp-name', undefined, undefined, undefined, { projectContainers: async () => ['demo-site-demo-app-php84-1'] });
+  fs.mkdirSync(path.join(f.directory, 'mcp'), { recursive: true });
+  fs.writeFileSync(path.join(f.directory, 'mcp', 'services.json'), JSON.stringify({ services: { wiki: { url: 'https://mcp.example.com/mcp', projects: ['alpha'] } } }));
+  const input = { provider: 'custom', label: 'CRM', scope: 'project', project: { stack: 'demo-site', instance: 'demo-app' },
+    baseUrl: 'https://api.crm.example/v2', auth: { type: 'bearer' }, allow: [{ method: 'POST', path: '/contacts/' }], apiKey: 'crm-test-token' };
+  await expect(f.manager.start({ ...input, route: 'wiki' })).rejects.toThrow('already a relay route');
+  expect(readAccountRegistry(f.directory)).toEqual([]);
+  await f.manager.start({ ...input, route: 'crm' });
+});
+
 test('a key account carries a manual expiry that a provider-reported date overrides, and an unreachable provider keeps the last check', async () => {
   let reply: () => Response = () => new Response(JSON.stringify({ expires_at: null }), { status: 200 });
   const request = (async () => reply()) as unknown as typeof fetch;
@@ -681,6 +754,20 @@ test('issue requests use the code hosting account the relay serves to the agent 
   expect(applied.defaults.providers.github).toMatchObject({ host: 'api.github.com', pathPrefix: '', gitHost: 'github.com', auth: 'apikey' });
 });
 
+test('Box write requests find the GitLab project integration of the calling container only', async () => {
+  const f = fixture('code-host-integration', undefined, undefined, (async () => new Response('{}')) as unknown as typeof fetch,
+    { projectContainers: async () => ['demo-site-demo-app-php84-1'] });
+  const allow = [{ method: 'POST', path: '/api/v4/projects/82/issues/*/notes' }];
+  await f.manager.start({ provider: 'gitlab', label: 'GitLab', scope: 'project', project: { stack: 'demo-site', instance: 'demo-app' },
+    host: 'https://gitlab.example.com', allow, apiKey: 'glpat-integration-key' });
+  // The relay's network-qualified name and the bare container name both match.
+  expect(f.manager.codeHostIntegrationFor(['demo-site-demo-app-php84-1.agent_egress', 'demo-site-demo-app-php84-1'], 'gitlab.example.com'))
+    .toMatchObject({ provider: 'gitlab', host: 'gitlab.example.com', key: 'glpat-integration-key', allow });
+  // Another container, or another server, never gets this token.
+  expect(f.manager.codeHostIntegrationFor('demo-site-other-agent-1', 'gitlab.example.com')).toBeUndefined();
+  expect(f.manager.codeHostIntegrationFor('demo-site-demo-app-php84-1', 'gitlab.other.example')).toBeUndefined();
+});
+
 test('issue requests match relay clients by the network-qualified container hostname the relay sees', async () => {
   const request = (async () => new Response('{}', { status: 200 })) as unknown as typeof fetch;
   const relayEnvFile = path.join(root, 'qualified-relay.env');
@@ -730,4 +817,103 @@ test('with encryption at rest Box saves keys sealed and still reads them for lis
     await f.manager.usage(request);
     expect(sent).toEqual(['Bearer sealed-vibe-key']);
   } finally { configureCredentialSealing({}, null); }
+});
+
+test('an MCP path is stored and listed for a custom integration; presets and malformed paths are refused', async () => {
+  const f = fixture('integration-mcp-path', undefined, undefined, (async () => new Response('{}')) as unknown as typeof fetch,
+    { projectContainers: async () => ['demo-site-demo-app-php84-1'] });
+  const project = { stack: 'demo-site', instance: 'demo-app' };
+  const custom = { provider: 'custom', label: 'CRM', scope: 'project', project, route: 'crm', baseUrl: 'https://api.crm.example/v2',
+    auth: { type: 'bearer' }, allow: [{ method: 'GET', path: '/contacts' }], apiKey: 'crm-test-token' };
+  for (const mcpPath of ['mcp', '/mcp/*', '/a//b', '/mcp?x=1', '/%6dcp', '/' + 'a'.repeat(200), null]) {
+    await expect(f.manager.start({ ...custom, mcpPath })).rejects.toThrow('MCP path');
+  }
+  await expect(f.manager.start({ provider: 'gitlab', label: 'GitLab', scope: 'project', project, host: 'https://gitlab.example.com',
+    allow: [{ method: 'GET', path: '/api/v4/projects/1' }], apiKey: 'glpat-test-token', mcpPath: '/mcp' })).rejects.toThrow('only to a custom integration');
+  // Empty allowed calls stay refused for presets and for custom integrations without mcpPath.
+  await expect(f.manager.start({ provider: 'gitlab', label: 'GitLab', scope: 'project', project, host: 'https://gitlab.example.com',
+    allow: [], apiKey: 'glpat-test-token' })).rejects.toThrow('Each allowed call');
+  await expect(f.manager.start({ provider: 'github', label: 'GitHub', scope: 'project', project, host: 'https://github.com',
+    allow: [], apiKey: 'ghp-test-token' })).rejects.toThrow('Each allowed call');
+  await expect(f.manager.start({ ...custom, allow: [] })).rejects.toThrow('Each allowed call');
+  // Non-arrays, invalid rules and >32 rules stay refused even when mcpPath is set.
+  for (const allow of [null, '[]', [{ method: 'HEAD', path: '/x' }], Array.from({ length: 33 }, (_, i) => ({ method: 'GET', path: `/p${i}` }))]) {
+    await expect(f.manager.start({ ...custom, mcpPath: '/mcp', allow })).rejects.toThrow('Each allowed call');
+  }
+  expect(readAccountRegistry(f.directory)).toEqual([]);
+  const { id: crmId } = await f.manager.start({ ...custom, mcpPath: '/mcp' });
+  expect(readAccountRegistry(f.directory)[0].mcpPath).toBe('/mcp');
+  expect((await f.manager.list()).accounts[0]).toMatchObject({ route: 'crm', mcpPath: '/mcp', allow: custom.allow });
+  expect(applyProviderAccounts(f.directory, { defaults: { providers: {}, services: {} }, clients: [] }).projectGrants[0]).toMatchObject({ name: 'crm', mcpPath: '/mcp', allow: custom.allow });
+  // A custom integration with a valid mcpPath accepts empty allowed calls on start, edit and relay grant emission.
+  const { id: brainId } = await f.manager.start({ ...custom, route: 'brain', label: 'Brain', mcpPath: '/mcp', allow: [] });
+  expect(readAccountRegistry(f.directory).find((a: { id: string }) => a.id === brainId)).toMatchObject({ route: 'brain', mcpPath: '/mcp', allow: [] });
+  expect((await f.manager.list()).accounts.find((a: { id: string }) => a.id === brainId)).toMatchObject({ route: 'brain', mcpPath: '/mcp', allow: [] });
+  expect(applyProviderAccounts(f.directory, { defaults: { providers: {}, services: {} }, clients: [] }).projectGrants.find((g: { name: string }) => g.name === 'brain'))
+    .toMatchObject({ name: 'brain', mcpPath: '/mcp', allow: [] });
+  // Editing allow to [] succeeds when mcpPath is set, but stays refused without mcpPath or for invalid allow values.
+  expect(await f.manager.update(crmId, { allow: [] })).toMatchObject({ id: crmId, route: 'crm', mcpPath: '/mcp', allow: [] });
+  expect(readAccountRegistry(f.directory).find((a: { id: string }) => a.id === crmId).allow).toEqual([]);
+  await expect(f.manager.update(crmId, { allow: [{ method: 'HEAD', path: '/x' }] })).rejects.toThrow('Each allowed call');
+  const { id: plainId } = await f.manager.start({ ...custom, route: 'plain', label: 'Plain' });
+  await expect(f.manager.update(plainId, { allow: [] })).rejects.toThrow('Each allowed call');
+});
+
+test('loginHarnesses reports installed sign-in CLIs, refuses missing ones, and falls back when unknown', async () => {
+  const stackDir = path.join(root, 'harness-stack');
+  const activeDir = path.join(stackDir, '.harness', 'active');
+  const selectionFile = path.join(activeDir, 'selection.json');
+  fs.mkdirSync(activeDir, { recursive: true });
+  save(selectionFile, { volume: 'carapa-harness-live-test', manifest: { harnesses: { codex: { version: '1.0.0' } } } });
+  const listStacks = async () => [{ path: stackDir }];
+
+  const f = fixture('harness-known', undefined, 'carapa-harness-live-test', undefined, { listStacks });
+  expect((await f.manager.list()).loginHarnesses).toEqual({
+    anthropic: { harness: 'claude', installed: false },
+    codex: { harness: 'codex', installed: true },
+    antigravity: { harness: 'antigravity-acp', installed: false },
+    meta: { harness: 'muse', installed: false },
+    xai: { harness: 'grok', installed: false },
+    cursor: { harness: 'cursor', installed: false },
+  });
+
+  // Missing CLI is refused before creating an attempt directory or starting Docker.
+  const refusal = f.manager.start({ provider: 'anthropic', label: 'Claude', scope: 'shared' });
+  await expect(refusal).rejects.toThrow(ProviderAccountError);
+  await expect(refusal).rejects.toThrow('The claude CLI is not installed in the sandbox harness volume. Install it (harness.py install claude) and connect again.');
+  expect(f.calls).toEqual([]);
+  expect(fs.readdirSync(path.join(f.directory, 'attempts'))).toEqual([]);
+
+  // Installed CLI starts normally.
+  const codexLogin = await f.manager.start({ provider: 'codex', label: 'Codex', scope: 'shared' });
+  expect(f.calls.filter(c => c[0] === 'run')).toHaveLength(1);
+  await f.manager.cancel(codexLogin.id);
+
+  // Installing claude in selection.json takes effect immediately without restarting the manager.
+  save(selectionFile, { volume: 'carapa-harness-live-test', manifest: { harnesses: { codex: { version: '1.0.0' }, claude: { version: '1.0.0' } } } });
+  expect((await f.manager.list()).loginHarnesses?.anthropic).toEqual({ harness: 'claude', installed: true });
+  const claudeLogin = await f.manager.start({ provider: 'anthropic', label: 'Claude', scope: 'shared' });
+  expect(f.calls.filter(c => c[0] === 'run')).toHaveLength(2);
+  await f.manager.cancel(claudeLogin.id);
+
+  // Unknown harness sets omit loginHarnesses and allow every sign-in to start as before.
+  save(selectionFile, { volume: 'carapa-harness-live-test', manifest: { harnesses: {} } });
+  const unset = fixture('harness-unset', undefined, undefined, undefined, { listStacks });
+  expect(await unset.manager.list()).not.toHaveProperty('loginHarnesses');
+  const unsetLogin = await unset.manager.start({ provider: 'anthropic', label: 'Claude', scope: 'shared' });
+  expect(unset.calls.filter(c => c[0] === 'run')).toHaveLength(1);
+  await unset.manager.cancel(unsetLogin.id);
+
+  for (const [label, write] of [
+    ['other-volume', () => save(selectionFile, { volume: 'carapa-harness-live-other', manifest: { harnesses: {} } })],
+    ['malformed-json', () => fs.writeFileSync(selectionFile, '{not-json')],
+    ['malformed-manifest', () => save(selectionFile, { volume: 'carapa-harness-live-test', manifest: { harnesses: [] } })],
+    ['missing-file', () => fs.rmSync(selectionFile)],
+  ] as const) {
+    write();
+    const listed = await f.manager.list();
+    expect(listed).not.toHaveProperty('loginHarnesses');
+    const started = await f.manager.start({ provider: 'anthropic', label, scope: 'shared' });
+    await f.manager.cancel(started.id);
+  }
 });

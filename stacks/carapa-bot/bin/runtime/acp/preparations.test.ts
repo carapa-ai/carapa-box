@@ -69,6 +69,33 @@ describe('ACP harness preparation', () => {
     expect(models.providers['carapa-codex'].apiKey).toEndWith('.relay');
   });
 
+  test('starts Prime from the relay provider alone when no model template is mounted', () => {
+    const root = mkdtempSync(join(tmpdir(), 'carapa-prime-acp-'));
+    roots.push(root);
+    const value = context(root);
+    const configDir = join(root, 'prime');
+    value.env.PRIME_AGENT_CODING_AGENT_DIR = configDir;
+    value.env.PRIME_AGENT_MODELS_TEMPLATE = join(root, 'missing-prime-models.json');
+
+    preparePrimeRelay(value);
+
+    const models = JSON.parse(readFileSync(join(configDir, 'models.json'), 'utf8'));
+    expect(Object.keys(models.providers)).toEqual(['carapa-codex']);
+    expect(models.providers['carapa-codex'].baseUrl).toBe('http://api-relay:8080/codex');
+  });
+
+  test('rejects a Prime model template that is present but unusable', () => {
+    const root = mkdtempSync(join(tmpdir(), 'carapa-prime-acp-'));
+    roots.push(root);
+    const value = context(root);
+    const template = join(root, 'prime-models.json');
+    writeFileSync(template, '{ "providers": [');
+    value.env.PRIME_AGENT_CODING_AGENT_DIR = join(root, 'prime');
+    value.env.PRIME_AGENT_MODELS_TEMPLATE = template;
+
+    expect(() => preparePrimeRelay(value)).toThrow('Prime Agent model template is invalid');
+  });
+
   test('quarantines Hermes state only when its latest provider conflicts', () => {
     const root = mkdtempSync(join(tmpdir(), 'carapa-hermes-acp-'));
     roots.push(root);

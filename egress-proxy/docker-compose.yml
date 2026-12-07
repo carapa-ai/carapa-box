@@ -74,10 +74,14 @@ services:
       carapa.egress.definition-hash: "${EGRESS_DEFINITION_HASH_API_RELAY:-}"
     user: "${RELAY_UID:-1000}:${RELAY_GID:-1000}"
     restart: unless-stopped
-    # SIGTERM starts a graceful drain (waits for in-flight requests, capped by
-    # RELAY_DRAIN_TIMEOUT_MS = 15 min). Keep Docker's SIGKILL just above that cap
-    # so a restart/recreate never cuts an active LLM stream.
-    stop_grace_period: 16m
+    # SIGTERM starts a graceful drain (waits for in-flight requests) capped by
+    # RELAY_STOP_DRAIN_TIMEOUT_MS = 60 s: while it runs, the relay refuses new
+    # connections and the replacement container cannot start, so a stop must be
+    # short. Keep Docker's SIGKILL just above that cap. Code updates do not stop
+    # the relay: SIGHUP reloads in place (the old worker keeps the 15 min
+    # RELAY_DRAIN_TIMEOUT_MS while the new one serves). Box recreates pass
+    # --timeout 75 as well, for containers created with an older grace.
+    stop_grace_period: 75s
     security_opt:
       - no-new-privileges:true
       - seccomp:../security/seccomp-proxy.json

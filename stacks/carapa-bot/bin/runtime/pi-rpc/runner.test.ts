@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import type { RunContext } from '../contracts';
 import { isAlive } from '../processes';
 import { stopRun } from '../stop';
-import { runPiRpcHarness } from './runner';
+import { piCommand, runPiRpcHarness, writePiMcpConfig } from './runner';
 
 const roots: string[] = [];
 const runtimeBinDir = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
@@ -55,6 +55,29 @@ function context(root: string, turn: string): RunContext {
 }
 
 describe('Pi managed RPC runner', () => {
+  test('passes the relay MCP servers through a run-scoped --mcp-config file, carrying over the global adapter override', () => {
+    const root = mkdtempSync(join(tmpdir(), 'carapa-pi-mcp-'));
+    roots.push(root);
+    const run = context(root, 'mcp');
+    const agentDir = join(root, 'agent');
+    mkdirSync(agentDir);
+    writeFileSync(join(agentDir, 'mcp-adapter.json'), JSON.stringify({ settings: { toolPrefix: 'short' }, mcpServers: { own: { url: 'http://own' } } }));
+    const servers = [{ name: 'carapa-mail', url: 'http://api-relay:8080/carapa-mail/mcp' }, { name: 'notion', url: 'http://api-relay:8080/notion/mcp' }];
+    const sessionDir = join(root, 'sessions', 'conversation-pi');
+    mkdirSync(sessionDir, { recursive: true });
+    const path = writePiMcpConfig(sessionDir, { PI_CODING_AGENT_DIR: agentDir }, servers);
+    expect(path).toBe(join(sessionDir, 'mcp-servers.json'));
+    expect(JSON.parse(readFileSync(join(sessionDir, 'mcp-servers.json'), 'utf8'))).toEqual({
+      settings: { toolPrefix: 'short' },
+      mcpServers: { own: { url: 'http://own' }, 'carapa-mail': { url: servers[0].url }, notion: { url: servers[1].url } },
+    });
+    const command = piCommand(run, '', path);
+    expect(command[command.indexOf('--mcp-config') + 1]).toBe(join(sessionDir, 'mcp-servers.json'));
+    // An empty list launches exactly as before.
+    expect(writePiMcpConfig(sessionDir, {}, [])).toBeUndefined();
+    expect(piCommand(run, '')).not.toContain('--mcp-config');
+  });
+
   test('streams V1 during a fresh task turn and retires its RPC daemon', async () => {
     const root = mkdtempSync(join(tmpdir(), 'carapa-pi-rpc-task-'));
     roots.push(root);
@@ -164,6 +187,22 @@ process.on('SIGTERM', () => process.exit(0));
       { type: 'agent_end', messages: [{ role: 'assistant', content: [], stopReason: 'error', errorMessage: refusal }], willRetry: false },
     ]);
     expect(refused.terminal).toMatchObject({ type: 'run', status: 'failed', error: { message: refusal } });
+
+    // A final reply cut off at the output limit fails the run; one Pi recovered from does not.
+    const cutOff = { role: 'assistant', content: [], stopReason: 'length' };
+    const truncated = await runWith([
+      { type: 'message_end', message: cutOff },
+      { type: 'agent_end', messages: [cutOff], willRetry: false },
+    ]);
+    expect(truncated).toMatchObject({ exitCode: 1, terminal: { type: 'run', status: 'failed', stopReason: 'length' } });
+    expect(truncated.terminal.error.message).toContain('output limit');
+
+    const recovered = await runWith([
+      { type: 'message_end', message: cutOff },
+      { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'done' }], stopReason: 'stop' } },
+      { type: 'agent_end', messages: [cutOff, { role: 'assistant', content: [{ type: 'text', text: 'done' }], stopReason: 'stop' }], willRetry: false },
+    ]);
+    expect(recovered).toMatchObject({ exitCode: 0, terminal: { type: 'run', status: 'completed' } });
   });
 
   test('announces a new session only after Pi has saved it', async () => {

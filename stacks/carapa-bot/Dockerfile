@@ -1,23 +1,25 @@
 # syntax=docker/dockerfile:1
 # Public runtime: harnesses are installed separately into immutable volumes.
 FROM node:26-trixie@sha256:e18c3ccdf7d71619990b0e85639f506e2028a95410999cab24cc373cbd10e0ac AS bun-build
-# To bump Bun, change BUN_VERSION and both sha256 ARGs (from the release's SHASUMS256.txt).
-ARG BUN_VERSION=1.4.4
-ARG BUN_SHA256_AMD64=bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c
-ARG BUN_SHA256_ARM64=baa6bb36f51d6e58561e02bbea825038a9df454f673d6d776e8bbf86f8c7850e
+# Bun follows the newest release. build.sh passes its version, so a new one changes
+# this layer's cache key; without it the build downloads whatever is newest.
+ARG BUN_VERSION
 ARG TARGETARCH
 RUN case "${TARGETARCH}" in \
-      amd64) BUN_ASSET=bun-linux-x64; BUN_SHA256="${BUN_SHA256_AMD64}" ;; \
-      arm64) BUN_ASSET=bun-linux-aarch64; BUN_SHA256="${BUN_SHA256_ARM64}" ;; \
+      amd64) BUN_ASSET=bun-linux-x64 ;; \
+      arm64) BUN_ASSET=bun-linux-aarch64 ;; \
       *) echo "unsupported TARGETARCH: '${TARGETARCH}'" >&2; exit 1 ;; \
     esac \
-    && curl -fsSL -o /tmp/bun.zip "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/${BUN_ASSET}.zip" \
-    && echo "${BUN_SHA256}  /tmp/bun.zip" | sha256sum -c - \
-    && unzip -q /tmp/bun.zip -d /tmp/bun \
+    && BUN_RELEASE="https://github.com/oven-sh/bun/releases/${BUN_VERSION:+download/bun-v$BUN_VERSION}" \
+    && if [ -z "$BUN_VERSION" ]; then BUN_RELEASE="${BUN_RELEASE}latest/download"; fi \
+    && cd /tmp \
+    && curl -fsSL -O "${BUN_RELEASE}/${BUN_ASSET}.zip" -O "${BUN_RELEASE}/SHASUMS256.txt" \
+    && grep " ${BUN_ASSET}.zip\$" SHASUMS256.txt | sha256sum -c - \
+    && unzip -q "${BUN_ASSET}.zip" -d /tmp/bun \
     && install -D -m 755 "/tmp/bun/${BUN_ASSET}/bun" /opt/bun/bin/bun \
     && ln -s bun /opt/bun/bin/bunx \
-    && rm -rf /tmp/bun /tmp/bun.zip \
-    && test "$(/opt/bun/bin/bun --version)" = "${BUN_VERSION}"
+    && rm -rf /tmp/bun "/tmp/${BUN_ASSET}.zip" /tmp/SHASUMS256.txt \
+    && { [ -z "$BUN_VERSION" ] || test "$(/opt/bun/bin/bun --version)" = "$BUN_VERSION"; }
 
 FROM dhi.io/node:26-dev@sha256:6d1c8db117086399179ccc021bb73dd11c027760d5625befe75e2ed5f8105372 AS carapa-bot-runtime
 
@@ -29,6 +31,7 @@ RUN npm install --global --prefix /opt/npm "npm@${NPM_VERSION}" \
     && test "$(/opt/npm/bin/npm --version)" = "${NPM_VERSION}"
 
 # socat: powers native relay sidecars such as the Gemini proxy harness.
+# poppler-utils: pdftoppm turns PDF pages into images so agents can check layouts.
 # debianutils is Essential, but the hardened base never ran its postinst, so the
 # /usr/bin/which alternative is missing; register it explicitly.
 # Install toolchains once; optional harness packages live in a separate volume.
@@ -39,6 +42,9 @@ RUN npm install --global --prefix /opt/npm "npm@${NPM_VERSION}" \
 # keep the installed version instead of stopping at dpkg's prompt. Build-only ARG,
 # so the published image does not inherit DEBIAN_FRONTEND.
 ARG DEBIAN_FRONTEND=noninteractive
+# build.sh passes today's date, so the cache cannot hold back OS security fixes:
+# this and every later step rebuilds on the first build of each day.
+ARG OS_REFRESH_DATE
 RUN apt-get update && apt-get upgrade -y --no-install-recommends \
     -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
   && GCC_V="$(apt-cache policy gcc-14 | awk '/Candidate:/{print $2}')" \
@@ -46,7 +52,7 @@ RUN apt-get update && apt-get upgrade -y --no-install-recommends \
     -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
   gcc-14-base="$GCC_V" libatomic1="$GCC_V" libgcc-s1="$GCC_V" libstdc++6="$GCC_V" \
   bash git jq curl wget python3 python3-pip python3-venv ripgrep ca-certificates procps coreutils debianutils passwd dropbear-bin openssh-client openssh-sftp-server util-linux \
-  mc htop socat gzip unzip tmux bubblewrap chromium libnss3-tools build-essential pulseaudio pulseaudio-utils xvfb \
+  mc htop socat gzip unzip tmux bubblewrap chromium libnss3-tools build-essential pulseaudio pulseaudio-utils xvfb poppler-utils \
   && update-alternatives --install /usr/bin/which which /usr/bin/which.debianutils 0 \
   && rm -rf /var/lib/apt/lists/*
 
@@ -63,6 +69,8 @@ RUN for f in /var/lib/dpkg/status.d/*; do \
 
 # npm 12.0.2 still bundles vulnerable releases of these dependencies. Update
 # them within their supported major versions until npm ships patched bundles.
+# tar stays at 7.5.21: 7.5.22-7.5.24 fix one finding but add four, and forcing
+# tar 8 breaks npm pack and install (checked 2026-12-05 with npm 12.0.2).
 # Remove build-only metadata: npm's unpublished docs workspace prevents npm
 # from resolving its installed runtime tree, even with --omit=dev.
 RUN node -e 'const fs=require("fs"),p="/opt/npm/lib/node_modules/npm/package.json",j=JSON.parse(fs.readFileSync(p)); delete j.devDependencies; delete j.workspaces; j.carapaRuntimePatches="Bundled dependencies updated by CarapaBot; see Dockerfile"; fs.writeFileSync(p,JSON.stringify(j,null,2)+"\n")' \
@@ -141,11 +149,11 @@ RUN find / -xdev -perm -4000 -exec chmod u-s {} + 2>/dev/null; \
 RUN dpkg --compare-versions "$(dpkg-query -W -f='${Version}' dropbear-bin)" ge 2024.84
 
 COPY --chmod=755 entrypoint.sh /usr/local/bin/entrypoint.sh
+# Model lists (pi-models.json, prime-models.json, omp-models.json) are not part of the image: they name a
+# deployment's own relays and local models. Mount them over /usr/local/share/carapa/; without them the
+# entrypoint leaves the agent home's model lists as they are.
 RUN install -d -m 755 /usr/local/share/carapa
-COPY --chmod=644 pi-models.json /usr/local/share/carapa/pi-models.json
-COPY --chmod=644 prime-models.json /usr/local/share/carapa/prime-models.json
 COPY --chmod=644 prime-settings.json /usr/local/share/carapa/prime-settings.json
-COPY --chmod=644 omp-models.json /usr/local/share/carapa/omp-models.json
 COPY --chmod=644 omp-settings.json /usr/local/share/carapa/omp-settings.json
 COPY --chmod=644 omp-lsp.json /usr/local/share/carapa/omp-lsp.json
 

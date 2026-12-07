@@ -5,7 +5,7 @@ import path from "node:path";
 
 import { listStacks, getEgressProxyDir, getEgressProxyCodeDir, validateStacksSecurity } from "./config.js";
 import { getStackStatus, startStack, execCompose, cleanupOrphanedAgentNetworks, reconnectProxyToAllAgentNetworks } from "./compose/client.js";
-import { computeEgressHashes, egressAutoRecreateEnabled, egressIdleWaitMs, egressHashEnv, parseRecordedHashes, parseRecordedDefinitionHashes, egressDefinitionHash, egressDefinitionHashEnvName, EGRESS_DEFINITION_SERVICES, parseEgressStatus, refreshEgressServices, startMissingEgressServices, type EgressStatus } from "./compose/egress-refresh.js";
+import { computeEgressHashes, egressAutoRecreateEnabled, egressRecreateArgs, egressIdleWaitMs, egressHashEnv, parseRecordedHashes, parseRecordedDefinitionHashes, egressDefinitionHash, egressDefinitionHashEnvName, EGRESS_DEFINITION_SERVICES, parseEgressStatus, refreshEgressServices, startMissingEgressServices, type EgressStatus } from "./compose/egress-refresh.js";
 import { checkEgressDeployDrift } from "./compose/egress-drift.js";
 import { runHook } from "./compose/hooks.js";
 import { execDocker as execDockerCmd, fileExists, parseEnvFile, splitDockerOutput } from "./utils.js";
@@ -21,8 +21,8 @@ import { handleBunRequest, activeSessions, watchProxyContainerRestarts, setBunSe
 import { fdPathAvailable } from "./runs/fd-path.js";
 import { bindHostError, resolveBindHost } from "./http/bind.js";
 import { hubConfigFromEnv, startHubConnection, type HubConnectionHandle } from "./hub/hub-client.js";
+import { BOX_VERSION } from "./http/build-info.js";
 
-const BOX_VERSION = "0.1.0";
 
 // Start server
 /** In-flight count (and api-relay's loaded code hash) from an egress service's loopback /_inflight; null if unknown. */
@@ -168,7 +168,7 @@ async function main() {
                     }
                     // Recreate services whose compose definition changed; bind-mounted code is loaded
                     // once per process: reload api-relay in place and recreate other services whose code changed.
-                    // Background: waiting for idle services can take up to EGRESS_IDLE_WAIT_MS.
+                    // Background: waiting for idle services can take up to EGRESS_IDLE_WAIT_MS (api-relay: 2 min).
                     void refreshEgressServices({
                         enabled: egressAutoRecreateEnabled(),
                         hashes,
@@ -178,7 +178,7 @@ async function main() {
                         warn: message => logger.warn(message),
                         recreate: async (service, hashEnv) => {
                             const env = { ...egressEnv, ...hashEnv };
-                            await execCompose(egressDir, ["up", "-d", "--force-recreate", "--no-deps", service], {
+                            await execCompose(egressDir, egressRecreateArgs(service), {
                                 projectName: "egress-proxy",
                                 env: { ...env, ...await egressDefinitionEnv(egressDir, [service], env) },
                             });
@@ -216,7 +216,7 @@ async function main() {
         // Pre-populate toolRegistry so REST /api/tools/* works before the first MCP session connects.
         // McpServer with no transport: sendLoggingMessage() calls inside handlers will fail silently
         // (all callers already use .catch(() => {})), so this is safe.
-        const _registryServer = new McpServer({ name: "carapa-box", version: "0.1.0", description: "registry-only" });
+        const _registryServer = new McpServer({ name: "carapa-box", version: BOX_VERSION, description: "registry-only" });
         registerTools(_registryServer);
 
         const hostname = resolveBindHost(args);
@@ -239,7 +239,7 @@ async function main() {
         // Stdio transport (default)
         const s = new McpServer({
             name: "carapa-box",
-            version: "0.1.0",
+            version: BOX_VERSION,
             description: "CarapaBox - Manages isolated Docker-based coding environments.",
         }, { capabilities: { logging: {} } });
         registerTools(s);

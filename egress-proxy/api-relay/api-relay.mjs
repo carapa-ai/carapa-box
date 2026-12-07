@@ -18,7 +18,7 @@
  *
  * Providers (untested):
  *   /openai/...    → api.openai.com                     (Bearer)
- *   /google/...    → generativelanguage.googleapis.com  (x-goog-api-key)
+ *   /google/...    → generativelanguage.googleapis.com  (x-goog-api-key; Bearer on /v1beta/openai)
  *   /nvidia/...    → integrate.api.nvidia.com           (Bearer)
  *   /mistral-eu/... → api.eu.mistral.ai                 (Bearer; EU-processed only, never api.mistral.ai)
  *
@@ -40,10 +40,13 @@ import zlib from 'node:zlib';
 import cluster from 'node:cluster';
 import { once } from 'node:events';
 import { Transform } from 'node:stream';
-import { anthropicAdminKeys, applyProviderAccounts, projectGrantsFor, selectProjectGrant } from './provider-account-config.mjs';
+import { anthropicAdminKeys, applyMcpServiceRegistry, applyProviderAccounts, mcpGrantsFor, mcpServicesFile, projectGrantsFor, selectProjectGrant } from './provider-account-config.mjs';
 import { createAccountPool, quotaExhaustedUntil, requestSession } from './account-pool.mjs';
 import { configureCredentialSealing, readCredentialFile, sealPlaintextCredentials, writeCredentialFile } from './credential-crypto.mjs';
+import { createBoardClient, createModernSupportCache, classifyRequest, elicitationWaitMs, isLegacyCall, mediateToolCall, mediationActive, passGuardedCall, prepareCall, probeModernSupport, rpcErrorReply } from './mcp-elicitation.mjs';
 import { MCP_AUTH, configuredMcpOAuthServices, createMcpOAuthProcessor, validateMcpOAuthConfig } from './mcp-oauth.mjs';
+import { createMcpAppViewProcessor } from './mcp-app-view.mjs';
+import { replyResult, teeReplyResult } from './mcp-app-results.mjs';
 import { URL, fileURLToPath } from 'node:url';
 import {
   buildWebSocketUpgradeHeaders,
@@ -69,6 +72,15 @@ export const AUTH_HEADERS = ['authorization', 'x-api-key', 'x-goog-api-key', 'pr
 
 export function googleApiKeyAuth(key) {
   return key ? { type: 'static', headers: { 'x-goog-api-key': key } } : null;
+}
+
+// Gemini's OpenAI-compatible endpoint (/v1beta/openai/...) accepts the key only
+// as a Bearer token; the native API takes x-goog-api-key.
+export function googleOpenAiAuthHeaders(route, targetPath, headers) {
+  const key = headers['x-goog-api-key'];
+  if (route !== 'google' || !key || !/^\/v1(beta)?\/openai(\/|\?|$)/.test(targetPath)) return headers;
+  const { 'x-goog-api-key': _, ...rest } = headers;
+  return { ...rest, authorization: `Bearer ${key}` };
 }
 
 export function googleApiKeyAuthFromConfig(config, readSecret) {
@@ -1194,12 +1206,16 @@ const DRAIN_ACCEPT_GRACE_MS = 5000;
 // Stop accepting connections, wait for in-flight work and for accepted connections
 // that have not sent their request yet (at most DRAIN_ACCEPT_GRACE_MS), then exit(0).
 // `servers` stop listening immediately and their idle keep-alive sockets close;
-// RELAY_DRAIN_TIMEOUT_MS caps the wait for in-flight work (default 15 min). A second
-// signal is ignored.
-function drainAndExit(tracker, servers, { name, env = process.env, cleanup = () => {} } = {}) {
+// The cap on the wait for in-flight work depends on why the worker drains. A stop
+// (SIGTERM/SIGINT, lost supervisor) is an outage until the process exits, so
+// RELAY_STOP_DRAIN_TIMEOUT_MS caps it (default 60 s). A reload (`reload: true`) has a
+// new worker already serving, so RELAY_DRAIN_TIMEOUT_MS caps it (default 15 min).
+// A second signal is ignored.
+function drainAndExit(tracker, servers, { name, env = process.env, cleanup = () => {}, reload = false } = {}) {
   if (tracker.draining) return;
-  const parsed = parseInt(env.RELAY_DRAIN_TIMEOUT_MS ?? '', 10);
-  const timeoutMs = Number.isFinite(parsed) && parsed >= 0 ? parsed : 900_000;
+  const [capName, defaultMs] = reload ? ['RELAY_DRAIN_TIMEOUT_MS', 900_000] : ['RELAY_STOP_DRAIN_TIMEOUT_MS', 60_000];
+  const parsed = parseInt(env[capName] ?? '', 10);
+  const timeoutMs = Number.isFinite(parsed) && parsed >= 0 ? parsed : defaultMs;
   console.log(`[drain] start inflight=${tracker.inflight} (${name})`);
   let cap = null;
   let graceTimer = null;
@@ -1467,7 +1483,7 @@ export function startApiRelay({ env = process.env, port = 8080, host, clientsDir
     try {
       const base = fs.existsSync(CLIENTS_DIR) ? readRelayConfigs(CLIENTS_DIR, env)
         : initial ? { clients: [], defaults: null } : (() => { throw new Error('Relay config directory disappeared'); })();
-      const next = applyProviderAccounts(env.PROVIDER_ACCOUNTS_DIR, base);
+      const next = applyMcpServiceRegistry(env.PROVIDER_ACCOUNTS_DIR, applyProviderAccounts(env.PROVIDER_ACCOUNTS_DIR, base));
       if (next.clients.some(client => client.isolation === 'strict') && env.RELAY_REQUIRE_KNOWN_CLIENTS !== '1') {
         throw new Error('Strict profiles require RELAY_REQUIRE_KNOWN_CLIENTS=1');
       }
@@ -1497,6 +1513,16 @@ export function startApiRelay({ env = process.env, port = 8080, host, clientsDir
     readSecret,
   }) : null;
   mcpOAuth?.start();
+  // Box's app-view and app-tool-call requests (file intents): the same token-injected upstream path as a sandbox call.
+  const mcpAppViews = mcpOAuth ? createMcpAppViewProcessor({
+    accountsDir: env.PROVIDER_ACCOUNTS_DIR,
+    getServices: () => configuredMcpOAuthServices(defaultConfig, clientConfigs),
+    getMcpAuth: mcpOAuth.getMcpAuth,
+    send: (host, targetPath, method, headers, body) => forwardRequest({ host }, targetPath, method, headers, body),
+    // Declared further down; read when a tool call runs.
+    getMediation: () => ({ board: boardClient, hubSecret: HUB_SECRET, waitMs: elicitationWait }),
+  }) : null;
+  mcpAppViews?.start();
 
   let _watchTimer;
   let configWatcher;
@@ -1512,7 +1538,9 @@ export function startApiRelay({ env = process.env, port = 8080, host, clientsDir
   function configSignature() {
     try {
       const files = fs.readdirSync(CLIENTS_DIR).filter(name => name.endsWith('.json')).sort().map(name => path.join(CLIENTS_DIR, name));
-      if (env.PROVIDER_ACCOUNTS_DIR && fs.existsSync(path.join(env.PROVIDER_ACCOUNTS_DIR, 'accounts.json'))) files.push(path.join(env.PROVIDER_ACCOUNTS_DIR, 'accounts.json'));
+      if (env.PROVIDER_ACCOUNTS_DIR) {
+        for (const file of [path.join(env.PROVIDER_ACCOUNTS_DIR, 'accounts.json'), mcpServicesFile(env.PROVIDER_ACCOUNTS_DIR)]) if (fs.existsSync(file)) files.push(file);
+      }
       return files.map(file => {
         const stat = fs.statSync(file);
         return [file, stat.ino, stat.size, stat.mtimeMs].join(':');
@@ -1937,7 +1965,7 @@ export function startApiRelay({ env = process.env, port = 8080, host, clientsDir
    * throw an uncaught 'error' on the upstream stream and crash the relay; instead
    * we tear down the client response so the agent sees a broken connection.
    */
-  function pipeUpstreamToClient(upstream, res, label) {
+  function pipeUpstreamToClient(upstream, res, label, onResult) {
     let upstreamEnded = false;
     const destroyUpstreamOnClientClose = () => {
       if (!upstreamEnded) upstream.destroy();
@@ -1951,6 +1979,8 @@ export function startApiRelay({ env = process.env, port = 8080, host, clientsDir
       console.error(`[relay] upstream stream error${label ? ` (${label})` : ''}: ${err.message}`);
       if (!res.writableEnded) res.destroy(err);
     });
+    // Passive listeners on the same stream: the sandbox gets every byte as sent, whatever the capture does.
+    if (onResult) teeReplyResult(upstream, onResult.id, onResult.keep);
     upstream.pipe(res, { end: true });
   }
 
@@ -2702,8 +2732,14 @@ export function startApiRelay({ env = process.env, port = 8080, host, clientsDir
   // ── Remote MCP OAuth services ──────────────────────────────────────────
   // The sandbox calls http://api-relay:8080/<service>; the relay injects the Bearer of the
   // sandbox's own project. Project identity comes only from the verified client hostname.
-  const MCP_OAUTH_PASSTHROUGH = ['accept', 'content-type', 'mcp-session-id', 'mcp-protocol-version', 'last-event-id'];
+  const MCP_OAUTH_PASSTHROUGH = ['accept', 'content-type', 'mcp-session-id', 'mcp-protocol-version', 'last-event-id', 'mcp-method', 'mcp-name'];
+  // MCP 2026-07-28 tools declare extra `Mcp-Param-<Name>` request headers via `x-mcp-header`.
+  const isMcpOAuthPassthrough = key => MCP_OAUTH_PASSTHROUGH.includes(key) || key.startsWith('mcp-param-');
   const MCP_OAUTH_PROJECT = /\.agent_egress_([\w-]+)$/;
+  // User confirmations (form elicitation) of services with `mediateElicitation`: docs/mcp-connections.md.
+  const elicitationWait = elicitationWaitMs(env.RELAY_MCP_ELICITATION_WAIT_MS);
+  const boardClient = createBoardClient({ baseUrl: boardBaseUrl, secret: HUB_SECRET });
+  const modernSupport = createModernSupportCache();
 
   // Sandbox-initiated login: the project always comes from the verified caller identity and the
   // request is never forwarded upstream. Revoke is deliberately not exposed here.
@@ -2718,7 +2754,7 @@ export function startApiRelay({ env = process.env, port = 8080, host, clientsDir
     return complete ? { action: 'complete', id: complete[1] } : null;
   }
 
-  async function handleMcpOAuthSandboxRoute(req, res, { name, project, route }) {
+  async function handleMcpOAuthSandboxRoute(req, res, { name, project, route, config }) {
     const reply = (status, body) => {
       res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       res.end(JSON.stringify(body));
@@ -2738,6 +2774,10 @@ export function startApiRelay({ env = process.env, port = 8080, host, clientsDir
         return reply(200, { service: name, project, state: mcpOAuth.projectState(name, project),
           logins: mcpOAuth.listLogins(name, project), relayCode: RELAY_CODE });
       }
+      if (config.login === 'token') {
+        logCall(route.id);
+        return reply(403, { error: 'token_login_admin_only' });
+      }
       if (route.action === 'login') {
         const id = mcpOAuth.createAttempt(name, project);
         logCall(id);
@@ -2751,6 +2791,7 @@ export function startApiRelay({ env = process.env, port = 8080, host, clientsDir
       if (!mcpOAuth.submitCallback(route.id, name, project, value)) return reply(404, { error: 'unknown_login' });
       return reply(202, { id: route.id });
     } catch (error) {
+      if (error?.code === 'token_login_admin_only') return reply(403, { error: error.code });
       if (error?.code === 'login_in_progress' || error?.code === 'too_many_logins') return reply(429, { error: error.code });
       console.error('[relay] MCP OAuth sandbox route failed:', error?.code || 'internal_error');
       return reply(500, { error: 'internal_error' });
@@ -2788,17 +2829,24 @@ export function startApiRelay({ env = process.env, port = 8080, host, clientsDir
       res.end(JSON.stringify({ error: 'Too Many Requests', scope: limited.scope, provider: name, retryAfter: limited.retryAfter }));
       return;
     }
-    if (sandboxRoute) return handleMcpOAuthSandboxRoute(req, res, { name, project, route: sandboxRoute });
+    if (sandboxRoute) return handleMcpOAuthSandboxRoute(req, res, { name, project, route: sandboxRoute, config });
 
     const body = await readCappedBody(req, res, MAX_REQUEST_BODY_BYTES);
     if (!body) return;
     let rpcMethod;
     let tool;
+    let rpcId;
+    let toolArguments;
     try {
       const parsed = JSON.parse(body.toString('utf8'));
       rpcMethod = typeof parsed?.method === 'string' ? parsed.method : undefined;
       tool = typeof parsed?.params?.name === 'string' ? parsed.params.name : undefined;
+      rpcId = parsed?.id;
+      toolArguments = parsed?.params?.arguments;
     } catch { /* not JSON-RPC: the upstream reports it */ }
+    // A tools/call reply is kept for the app view (in memory) when the tool declares one; see mcp-app-results.mjs.
+    const capture = mcpAppViews && rpcMethod === 'tools/call' && tool !== undefined && (typeof rpcId === 'string' || typeof rpcId === 'number')
+      ? { id: rpcId, keep: result => void mcpAppViews.keepResult({ service: name, project, tool, arguments: toolArguments, result }) } : null;
     const startedAt = Date.now();
     res.once('close', () => console.log('[relay] MCP OAuth request', JSON.stringify({
       service: name, project, http_method: req.method, rpc_method: rpcMethod, tool,
@@ -2810,27 +2858,61 @@ export function startApiRelay({ env = process.env, port = 8080, host, clientsDir
     };
     const url = new URL(config.url);
     const targetPath = url.pathname + mcpOAuthQuery(url, queryAt === -1 ? '' : rest.slice(queryAt + 1), queryAt !== -1);
-    const send = auth => {
-      const headers = stripClientAuthHeaders(Object.fromEntries(MCP_OAUTH_PASSTHROUGH
-        .filter(key => req.headers[key] !== undefined).map(key => [key, req.headers[key]])));
-      return forwardRequest({ host: url.hostname }, targetPath, req.method,
-        { ...headers, ...auth.headers, host: url.hostname, 'accept-encoding': 'identity' }, body.length ? body : undefined);
-    };
-
-    try {
-      const auth = await mcpOAuth?.getMcpAuth(name, project);
-      if (!auth) return notConnected('mcp_oauth_not_connected');
+    const sandboxHeaders = Object.fromEntries(Object.entries(req.headers)
+      .filter(([key, value]) => value !== undefined && isMcpOAuthPassthrough(key)));
+    // One upstream POST with the project's Bearer; a 401 refreshes once and resends (a 401 means the request was not processed).
+    const exchange = async (headers, payload, method = req.method) => {
+      const send = auth => forwardRequest({ host: url.hostname }, targetPath, method,
+        { ...stripClientAuthHeaders(headers), ...auth.headers, host: url.hostname, 'accept-encoding': 'identity' }, payload.length ? payload : undefined);
+      const auth = await mcpOAuth?.getMcpAuth(name, project, { expectedUrl: config.url });
+      if (!auth) throw Object.assign(new Error('mcp_oauth_not_connected'), { notConnected: 'mcp_oauth_not_connected' });
       let upstream = await send(auth);
       if (upstream.statusCode === 401) {
         upstream.resume();
-        const refreshed = await mcpOAuth.getMcpAuth(name, project, { force: true });
-        if (!refreshed) return notConnected('mcp_oauth_refresh_failed');
+        const refreshed = await mcpOAuth.getMcpAuth(name, project, { force: true, rejected: auth, expectedUrl: config.url });
+        if (!refreshed) throw Object.assign(new Error('mcp_oauth_refresh_failed'), { notConnected: 'mcp_oauth_refresh_failed' });
         upstream = await send(refreshed);
         if (upstream.statusCode === 401) {
           upstream.resume();
-          return notConnected('mcp_oauth_refresh_failed');
+          throw Object.assign(new Error('mcp_oauth_refresh_failed'), { notConnected: 'mcp_oauth_refresh_failed' });
         }
       }
+      return upstream;
+    };
+
+    try {
+      let upstreamBody = body;
+      // Any method with a body: a tools/call is never forwarded as it came, and mediated calls are always POSTs.
+      if (mediationActive(config, HUB_SECRET) && body.length) {
+        const plan = classifyRequest(body);
+        if (plan.kind === 'refuse') return writeMediated(res, rpcErrorReply(null, plan.error));
+        if (plan.kind === 'stripped') upstreamBody = plan.body;
+        if (plan.kind === 'guarded') {
+          return writeMediated(res, await passGuardedCall({ rpc: plan.rpc, headers: sandboxHeaders, exchange: (headers, payload) => exchange(headers, payload, 'POST') }));
+        }
+        if (plan.kind === 'call') {
+          // Tracked before anything is awaited, so a disconnect during the discovery probe is not missed.
+          const gone = new AbortController();
+          if (res.destroyed) gone.abort();
+          else res.once('close', () => { if (!res.writableEnded) gone.abort(); });
+          const postUpstream = (headers, payload) => exchange(headers, payload, 'POST');
+          const probe = () => probeModernSupport(postUpstream);
+          const prepared = prepareCall(plan.rpc, sandboxHeaders, isLegacyCall(plan.rpc) && await modernSupport(name, probe));
+          if (prepared.upgraded || !prepared.legacy) {
+            const reply = await mediateToolCall({ rpc: plan.rpc, prepared, service: name, project, exchange: postUpstream, board: boardClient,
+              disconnected: gone.signal, waitMs: elicitationWait });
+            if (reply) {
+              writeMediated(res, reply);
+              const result = capture && replyResult(reply, capture.id);
+              if (result) capture.keep(result);
+            }
+            return;
+          }
+          // A legacy request to a service without 2026-07-28: forwarded as is, minus the sandbox's inputResponses and requestState.
+          upstreamBody = Buffer.from(JSON.stringify({ ...plan.rpc, params: prepared.params }));
+        }
+      }
+      const upstream = await exchange(sandboxHeaders, upstreamBody);
       // The sandbox's MCP client must never start its own OAuth flow.
       const headers = { ...upstream.headers };
       delete headers['www-authenticate'];
@@ -2838,14 +2920,20 @@ export function startApiRelay({ env = process.env, port = 8080, host, clientsDir
       if (stream) Object.assign(headers, { 'cache-control': 'no-cache', connection: 'keep-alive', 'x-accel-buffering': 'no' });
       res.writeHead(upstream.statusCode || 502, headers);
       if (stream) res.flushHeaders();
-      pipeUpstreamToClient(upstream, res, name);
+      pipeUpstreamToClient(upstream, res, name, capture);
     } catch (err) {
+      if (err?.notConnected) return notConnected(err.notConnected);
       console.error(`[relay] Error (${name}):`, err.message, err.code);
       if (!res.headersSent) {
         res.writeHead(502, { 'content-type': 'text/plain' });
         res.end(`${badGatewayMessage(err)}\n`);
       }
     }
+  }
+
+  function writeMediated(res, { status, headers, body }) {
+    res.writeHead(status, { ...headers, 'content-length': String(body.length) });
+    res.end(body);
   }
 
   // Headers a git client may send upstream; everything else (cookies, client
@@ -2901,18 +2989,45 @@ export function startApiRelay({ env = process.env, port = 8080, host, clientsDir
     }
   }
 
+  /**
+   * The remote MCP servers this sandbox's project can use: its connected mcp-oauth services and its
+   * project integrations with an `mcpPath`. Answered from the verified caller identity, never forwarded.
+   * An unresolved project lists no OAuth service; integrations depend only on the container.
+   */
+  async function handleMcpServicesList(res, clientHostname, clientConfig) {
+    const services = new Map();
+    const suffix = MCP_OAUTH_PROJECT.exec(clientHostname ?? '')?.[1];
+    const project = mcpOAuth && suffix ? await resolveProjectInstance(suffix) : null;
+    if (project) {
+      for (const name of configuredMcpOAuthServices(defaultConfig, clientConfigs).keys()) {
+        const config = await resolveService(name, clientConfig);
+        if (config?.auth === MCP_AUTH && Array.isArray(config.projects) && config.projects.includes(project) &&
+          mcpOAuth.projectState(name, project) === 'connected') services.set(name, `http://api-relay:8080/${name}`);
+      }
+    }
+    if (!forwardContext.getStore()) {
+      for (const grant of mcpGrantsFor(projectGrants, clientHostname)) {
+        if (!services.has(grant.name)) services.set(grant.name, `http://api-relay:8080/${grant.name}${grant.mcpPath}`);
+      }
+    }
+    res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+    res.end(JSON.stringify({ services: [...services].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([name, url]) => ({ name, url })) }));
+  }
+
   async function handleRelayRequest(req, res) {
     if (tracker.handleStatus(req, res)) return;
     tracker.hold(res, 'close', 'finish');
     if (FORWARD_MODE) return forwardHttpRequest(req, res);
     const clientHostname = forwardContext.getStore()?.sandbox ?? await resolveClientHostname(req.socket.remoteAddress);
     let selected;
+    // Never a service or route name (those start with a letter), so it cannot collide with one.
+    const isMcpServicesList = req.method === 'GET' && req.url.split('?')[0] === '/.mcp-services';
     try {
       if (!configHealthy) throw new Error('Invalid relay configuration');
       const routeName = req.url.split('/')[1];
       // Only a route served by a project grant (never a built-in or git route, never a forwarded request).
-      const ownRoute = !forwardContext.getStore() && !ownEntry(PROVIDERS, routeName) && !gitRouteProvider(routeName) &&
-        projectGrantsFor(projectGrants, routeName, clientHostname).length > 0;
+      const ownRoute = isMcpServicesList || (!forwardContext.getStore() && !ownEntry(PROVIDERS, routeName) && !gitRouteProvider(routeName) &&
+        projectGrantsFor(projectGrants, routeName, clientHostname).length > 0);
       selected = selectClientRoute({ clients: clientConfigs, defaults: defaultConfig,
         requireKnownClients: env.RELAY_REQUIRE_KNOWN_CLIENTS === '1' || defaultConfig?.requireKnownClients }, clientHostname, gitRouteProvider(routeName) || routeName, { allowRoute: ownRoute });
     } catch {
@@ -2921,6 +3036,7 @@ export function startApiRelay({ env = process.env, port = 8080, host, clientsDir
       return;
     }
     const { clientMatch, clientConfig, clientLabel } = selected;
+    if (isMcpServicesList) return handleMcpServicesList(res, clientHostname, clientConfig);
     const match = req.url.match(/^\/([\w-]+)(\/.*)?$/);
     if (!match) {
       res.writeHead(400, { 'content-type': 'text/plain' });
@@ -3264,7 +3380,7 @@ export function startApiRelay({ env = process.env, port = 8080, host, clientsDir
 
     // Build outbound headers — pass through everything, only override auth
     function buildHeaders(authHeaders) {
-      authHeaders = { ...authHeaders };
+      authHeaders = googleOpenAiAuthHeaders(name, targetPath, { ...authHeaders });
       const h = stripClientAuthHeaders(req.headers);
       delete h.host;
       // Remove existing auth headers before injecting ours
@@ -3741,13 +3857,14 @@ export function startApiRelay({ env = process.env, port = 8080, host, clientsDir
     clearTimeout(_watchTimer);
     configWatcher?.close();
     mcpOAuth?.stop();
+    mcpAppViews?.stop();
   };
 
   return {
-    server, sniServer, oauthManager, mcpOAuth, forwarderListener, reload: () => loadClientConfigs(),
+    server, sniServer, oauthManager, mcpOAuth, mcpAppViews, forwarderListener, reload: () => loadClientConfigs(),
     tracker,
-    drain() {
-      drainAndExit(tracker, [server, sniServer, forwarderListener].filter(Boolean), { name: 'api-relay', env, cleanup: stopBackground });
+    drain({ reload = false } = {}) {
+      drainAndExit(tracker, [server, sniServer, forwarderListener].filter(Boolean), { name: 'api-relay', env, cleanup: stopBackground, reload });
     },
     close() {
       stopBackground();
@@ -3763,14 +3880,15 @@ export function startApiRelay({ env = process.env, port = 8080, host, clientsDir
 // SIGHUP forks a worker that loads the current code from disk. Once it listens,
 // the old worker stops accepting connections and drains its open requests, so no
 // connection is refused. A worker that fails to start leaves the old one serving.
-// SIGTERM drains every worker, then the supervisor exits.
+// SIGTERM drains every worker, then the supervisor exits. A worker replaced by a reload
+// drains with RELAY_DRAIN_TIMEOUT_MS; a stop uses the shorter RELAY_STOP_DRAIN_TIMEOUT_MS.
 export function superviseRelay({ readyTimeoutMs = 30_000 } = {}) {
   const live = new Set();
   let current = null;
   let stopping = false;
   let failures = 0;
   let chain = Promise.resolve();
-  const drain = worker => { try { worker.send({ type: 'drain' }); } catch { /* already gone */ } };
+  const drain = (worker, reason) => { try { worker.send({ type: 'drain', reason }); } catch { /* already gone */ } };
 
   // Resolves the worker once it reports all listeners up, or null if it exits first.
   const fork = () => new Promise(resolve => {
@@ -3812,12 +3930,12 @@ export function superviseRelay({ readyTimeoutMs = 30_000 } = {}) {
       return;
     }
     failures = 0;
-    if (stopping) { drain(next); return; }
+    if (stopping) { drain(next, 'stop'); return; }
     const old = current;
     current = next;
     console.log(`[supervisor] worker ${next.process.pid} serving (${reason})` +
       (old ? `; worker ${old.process.pid} drains its open requests` : ''));
-    if (old) drain(old);
+    if (old) drain(old, 'reload');
   };
   // Starts, reloads and restarts run one at a time.
   const schedule = (reason, delayMs = 0) => setTimeout(() => { chain = chain.then(() => replace(reason)); }, delayMs);
@@ -3827,7 +3945,7 @@ export function superviseRelay({ readyTimeoutMs = 30_000 } = {}) {
     stopping = true;
     console.log(`[supervisor] stopping; ${live.size} worker(s) drain`);
     if (live.size === 0) process.exit(0);
-    for (const worker of live) drain(worker);
+    for (const worker of live) drain(worker, 'stop');
   };
   process.on('SIGTERM', stop);
   process.on('SIGINT', stop);
@@ -3839,7 +3957,7 @@ function runRelayWorker() {
   // The worker serves every sandbox's streams: log a stray rejection instead of exiting.
   process.on('unhandledRejection', reason => console.error('[relay] Unhandled rejection:', reason?.stack || reason));
   const relay = startApiRelay({ port: Number(process.env.RELAY_PORT) || 8080 });
-  process.on('message', message => { if (message?.type === 'drain') relay.drain(); });
+  process.on('message', message => { if (message?.type === 'drain') relay.drain({ reload: message.reason === 'reload' }); });
   process.on('disconnect', () => relay.drain());
   process.on('SIGTERM', () => relay.drain());
   process.on('SIGINT', () => relay.drain());

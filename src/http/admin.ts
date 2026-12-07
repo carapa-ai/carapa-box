@@ -9,12 +9,96 @@ import { getStackStatus, listProjects } from "../compose/client.js";
 import { readContainerInventory, type ContainerStatus } from "../compose/inventory.js";
 import { toolRegistry } from "../tools/register.js";
 import { logger } from "../logger.js";
-import { resolveAuditLogPath } from "../audit.js";
+import { auditLog, resolveAuditLogPath } from "../audit.js";
 import { getRelayToken, setRelayToken, deleteRelayToken } from "../relay-token-store.js";
 import { configuredProviderAccounts, ProviderAccountError } from '../provider-accounts.js';
 import { getEgressDeployDrift } from "../compose/egress-drift.js";
-import { getProjectIdentity } from "../network-policy.js";
-import { configuredMcpConnections } from '../mcp-connections.js';
+import { getProjectIdentity, scheduleNetworkPolicyReload } from "../network-policy.js";
+import { configuredMcpConnections, McpAppViewError, McpServiceError } from '../mcp-connections.js';
+
+/** Request body limit of an MCP service definition. */
+const MCP_SERVICE_BODY_LIMIT = 16 * 1024;
+
+/** Request body limit of an app-view request (its optional `arguments` can be large). */
+const MCP_APP_VIEW_BODY_LIMIT = 64 * 1024;
+
+/**
+ * The app-view body: `service`, `project` and `tool` strings (the tool's format is checked by McpConnections)
+ * and optionally the tool call's `arguments` object; no other key. `arguments` goes through as parsed
+ * (a record schema would drop a `__proto__` key and change which kept result the arguments select).
+ */
+const appViewBodySchema = z.strictObject({
+    service: z.string(),
+    project: z.string(),
+    tool: z.string(),
+    arguments: z.custom<Record<string, unknown>>(value => !!value && typeof value === 'object' && !Array.isArray(value)).optional(),
+});
+
+function parseAppViewBody(text: string): z.infer<typeof appViewBodySchema> | undefined {
+    if (Buffer.byteLength(text) > MCP_APP_VIEW_BODY_LIMIT) return undefined;
+    let body: unknown;
+    try { body = JSON.parse(text); } catch { return undefined; }
+    const parsed = appViewBodySchema.safeParse(body);
+    return parsed.success ? parsed.data : undefined;
+}
+
+/** Request body limit of an MCP App tool call (its `arguments` are limited to 64 KB by McpConnections). */
+const MCP_APP_TOOL_CALL_BODY_LIMIT = 96 * 1024;
+
+/** Exactly `service`, `project`, `viewTool`, `tool` strings and an `arguments` object (sizes and name formats are checked by McpConnections). */
+const appToolCallBodySchema = z.strictObject({
+    service: z.string(), project: z.string(), viewTool: z.string(), tool: z.string(), arguments: z.record(z.string(), z.unknown()),
+});
+type AppToolCallBody = z.infer<typeof appToolCallBodySchema>;
+
+function parseAppToolCallBody(text: string): AppToolCallBody | undefined {
+    if (Buffer.byteLength(text) > MCP_APP_TOOL_CALL_BODY_LIMIT) return undefined;
+    let body: unknown;
+    try { body = JSON.parse(text); } catch { return undefined; }
+    const parsed = appToolCallBodySchema.safeParse(body);
+    return parsed.success ? parsed.data : undefined;
+}
+
+/** Board's MCP App tool call route: fixed status codes and error codes, never upstream text. The audit entry holds names only. */
+async function handleMcpAppToolCall(req: Request, headers: Record<string, string>): Promise<Response> {
+    const fail = (error: string, status: number) => jsonResponse({ error }, { status, headers });
+    const body = parseAppToolCallBody(await req.text());
+    let status = 200;
+    try {
+        if (!body) throw new McpAppViewError('invalid_request', 400);
+        let connections;
+        try { connections = configuredMcpConnections(); } catch { status = 503; return fail('unavailable', status); }
+        return jsonResponse(await connections.appToolCall(body), { headers });
+    } catch (error) {
+        const known = error instanceof McpAppViewError ? error : new McpAppViewError('upstream_failed', 502);
+        status = known.status;
+        return fail(known.code, status);
+    } finally {
+        auditLog({ timestamp: new Date().toISOString(), tool: 'mcp-connections', stack: '', service: body?.service.slice(0, 128) ?? '',
+            command: 'app-tool-call', projectName: body?.project.slice(0, 128) ?? '', allowed: status === 200,
+            ...(body && { details: { viewTool: body.viewTool.slice(0, 128), tool: body.tool.slice(0, 128) } }) });
+    }
+}
+
+/** Board's MCP App view route: fixed status codes and error codes, never upstream text. */
+async function handleMcpAppView(req: Request, headers: Record<string, string>): Promise<Response> {
+    const fail = (error: string, status: number) => jsonResponse({ error }, { status, headers });
+    const body = parseAppViewBody(await req.text());
+    let status = 200;
+    try {
+        if (!body) throw new McpAppViewError('invalid_request', 400);
+        let connections;
+        try { connections = configuredMcpConnections(); } catch { status = 503; return fail('unavailable', status); }
+        return jsonResponse(await connections.appView(body), { headers });
+    } catch (error) {
+        const known = error instanceof McpAppViewError ? error : new McpAppViewError('upstream_failed', 502);
+        status = known.status;
+        return fail(known.code, status);
+    } finally {
+        auditLog({ timestamp: new Date().toISOString(), tool: 'mcp-connections', stack: '', service: body?.service.slice(0, 128) ?? '',
+            command: 'app-view', projectName: body?.project.slice(0, 128) ?? '', allowed: status === 200 });
+    }
+}
 
 function jsonResponse(value: unknown, init: ResponseInit = {}): Response {
     const headers = new Headers(init.headers);
@@ -184,6 +268,12 @@ export async function handleAdminApi(req: Request, url: URL): Promise<Response> 
 
     if (pathname === '/api/admin/mcp-connections' || pathname.startsWith('/api/admin/mcp-connections/')) {
         const headers = { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' };
+        if (pathname === '/api/admin/mcp-connections/app-view') {
+            return method === 'POST' ? handleMcpAppView(req, headers) : jsonResponse({}, { status: 405, headers });
+        }
+        if (pathname === '/api/admin/mcp-connections/app-tool-call') {
+            return method === 'POST' ? handleMcpAppToolCall(req, headers) : jsonResponse({}, { status: 405, headers });
+        }
         try {
             const connections = configuredMcpConnections();
             const suffix = pathname.slice('/api/admin/mcp-connections'.length);
@@ -191,7 +281,21 @@ export async function handleAdminApi(req: Request, url: URL): Promise<Response> 
             if (!suffix && method === 'GET') result = connections.list();
             else if (suffix === '/login' && method === 'POST') result = connections.start(await req.json());
             else if (suffix === '/revoke' && method === 'POST') result = connections.revoke(await req.json());
-            else {
+            else if (/^\/services\/[^/]+$/.test(suffix)) {
+                if (method !== 'PUT' && method !== 'DELETE') return jsonResponse({}, { status: 405, headers });
+                const name = decodeURIComponent(suffix.slice('/services/'.length));
+                if (method === 'PUT') {
+                    const text = await req.text();
+                    if (Buffer.byteLength(text) > MCP_SERVICE_BODY_LIMIT) throw new McpServiceError('MCP service request is too large', 400);
+                    let body: unknown;
+                    try { body = JSON.parse(text); } catch { throw new McpServiceError('Invalid MCP service', 400); }
+                    result = connections.putService(name, body, { createOnly: req.headers.get('if-none-match') === '*' });
+                } else result = connections.deleteService(name);
+                // The relay's egress allowlist follows the registry's hosts.
+                scheduleNetworkPolicyReload();
+                auditLog({ timestamp: new Date().toISOString(), tool: 'mcp-connections', stack: '', service: name,
+                    command: method === 'PUT' ? 'put-service' : 'delete-service', projectName: '', allowed: true });
+            } else {
                 const match = /^\/login\/([a-f0-9-]{36})(\/complete)?$/.exec(suffix);
                 if (!match) return jsonResponse({}, { status: 404, headers });
                 if (match[2] && method === 'POST') result = connections.complete(match[1], ((await req.json()) as { value?: unknown } | null)?.value);
@@ -199,7 +303,9 @@ export async function handleAdminApi(req: Request, url: URL): Promise<Response> 
                 else return jsonResponse({}, { status: 405, headers });
             }
             return jsonResponse(result, { headers });
-        } catch {
+        } catch (error) {
+            // Service changes carry fixed refusal texts; nothing else is shown.
+            if (error instanceof McpServiceError) return jsonResponse({ error: error.message }, { status: error.status, headers });
             // Never serialize relay errors, authorization codes or file contents.
             return jsonResponse({ error: 'MCP connection operation failed. Check configuration, login state, or cancel and reconnect.' }, { status: 400, headers });
         }

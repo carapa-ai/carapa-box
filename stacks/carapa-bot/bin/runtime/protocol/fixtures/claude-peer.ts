@@ -97,6 +97,13 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   if (process.env.FAKE_PROMPT_FILE) writeFileSync(process.env.FAKE_PROMPT_FILE, prompt);
   // Only the first turn emits init: warm adapters must not depend on a repeated init.
   if (turns === 0) send({ type: 'system', subtype: 'init', session_id: session, ...(process.env.TEST_CLAUDE_SLASH_COMMANDS ? { slash_commands: JSON.parse(process.env.TEST_CLAUDE_SLASH_COMMANDS) } : {}) });
+  if (prompt.startsWith('[Carapa runtime]')) {
+    // Like an agent that, reminded, stops the watcher that outlived its work and reports.
+    send({ type: 'system', subtype: 'background_tasks_changed', tasks: [], session_id: session });
+    reply('stopped the finished watcher');
+    result();
+    return;
+  }
   reply(prompt);
   if (prompt === 'slow') { setTimeout(() => result(), 300); return; }
   if (prompt === 'crash') { process.stderr.write(`No conversation found with session ID: ${session}\n`); setTimeout(() => process.exit(7), 50); return; }

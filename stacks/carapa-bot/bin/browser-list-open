@@ -1,0 +1,22 @@
+#!/usr/bin/env node
+'use strict';
+// Read-only: reports which of the given contexts have an open browser. It
+// never starts or closes a browser and never takes the browser lock.
+// Board calls it with plain argv because sandbox_exec is shell-free.
+const fs = require('node:fs');
+const { readBrowser, browserIsOpen } = require('./browser-session.cjs');
+const MAX_IDS = 50;
+const isOpen = id => {
+  try {
+    const { env, cwd } = readBrowser(id, { forCleanup: true });
+    return fs.existsSync(env.PLAYWRIGHT_DAEMON_SESSION_DIR) && browserIsOpen(env, cwd);
+  } catch {
+    return false;
+  }
+};
+const ids = process.argv.slice(2);
+if (ids.length < 1 || ids.length > MAX_IDS) {
+  process.stderr.write(`Usage: browser-list-open <contextId> [<contextId> ...] (1-${MAX_IDS} ids)\n`);
+  process.exit(2);
+}
+process.stdout.write(JSON.stringify([...new Set(ids)].filter(isOpen)) + '\n');

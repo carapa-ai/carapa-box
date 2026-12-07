@@ -31,9 +31,44 @@ try {
   process.exit(1);
 }
 
+// The backend must never be this shim again: each shim would start the next one, without end,
+// until the sandbox runs out of processes and its main process dies (2026-12-04, a two-user UI
+// sandbox started with CARAPA_PLAYWRIGHT_REAL=/usr/local/ai-cli-bin/playwright-cli).
+// The depth count also stops a loop that runs through another wrapper.
+const SHIM_DEPTH_VAR = 'CARAPA_PLAYWRIGHT_SHIM_DEPTH';
+const MAX_SHIM_DEPTH = 3;
+const shimDepth = (Number.parseInt(process.env[SHIM_DEPTH_VAR] || '0', 10) || 0) + 1;
+if (shimDepth > MAX_SHIM_DEPTH) {
+  process.stderr.write(
+    `playwright-cli: refusing to start: ${shimDepth - 1} playwright-cli shims are already running inside each other. ` +
+      'CARAPA_PLAYWRIGHT_REAL must name the real Playwright CLI (the runtime sets it), not this shim; leave it unset.\n',
+  );
+  process.exit(126);
+}
+process.env[SHIM_DEPTH_VAR] = String(shimDepth);
+
+function isThisShim(candidate) {
+  try {
+    return fs.realpathSync(candidate) === fs.realpathSync(__filename);
+  } catch {
+    return false;
+  }
+}
+
+function configuredRealCli() {
+  const configured = process.env.CARAPA_PLAYWRIGHT_REAL;
+  if (!configured || !isThisShim(configured)) return configured;
+  process.stderr.write(
+    `playwright-cli: ignoring CARAPA_PLAYWRIGHT_REAL=${configured}: it is this shim, not the real CLI. ` +
+      'Do not set it yourself; the runtime already points it at the real CLI.\n',
+  );
+  delete process.env.CARAPA_PLAYWRIGHT_REAL;
+  return undefined;
+}
+
 function resolveRealCli() {
   const candidates = [
-    process.env.CARAPA_PLAYWRIGHT_REAL,
+    configuredRealCli(),
     // Public images install each harness in its own immutable directory.
     '/opt/carapa-harness/harnesses/playwright/lib/node_modules/@playwright/cli/playwright-cli.js',
     // Existing images moved the backend aside when they baked the old shim.

@@ -13,6 +13,9 @@ import {
     filterEnvPassthrough,
     isMountPathAllowed,
     validateMountPaths,
+    validateProjectMounts,
+    findLinkInsideAllowlist,
+    findLinkedGroupDirLeaf,
     validateCommand,
     parseCommandArgv,
     resolveTrustedCommand,
@@ -762,6 +765,7 @@ describe("validateMountPaths", () => {
         expect(await validateMountPaths({ EXTRA_MOUNT_1_NAME: "docs", EXTRA_MOUNT_2_NAME: "docs-2", WORKSPACE_PATH: "/workspace/repo" })).toBeNull();
         for (const env of <Record<string, string>[]>[
             { EXTRA_MOUNT_1_NAME: "ipc" },
+            { EXTRA_MOUNT_1_NAME: "projects" },
             { EXTRA_MOUNT_1_NAME: "../etc" },
             { EXTRA_MOUNT_1_NAME: "repo", WORKSPACE_PATH: "/workspace/repo" },
             { EXTRA_MOUNT_1_NAME: "docs", EXTRA_MOUNT_2_NAME: "docs" },
@@ -819,9 +823,196 @@ describe("validateMountPaths", () => {
         // value is falsy ("") — the `if (value && ...)` guard skips the check
         expect(await validateMountPaths({ LOCAL_REPO: "" })).toBeNull();
     });
+
+    describe("GROUP_DIR leaf link", () => {
+        const withDirs = async (run: (dir: string, outside: string) => Promise<void>) => {
+            const dir = fs.realpathSync(makeTempDir());
+            const outside = fs.realpathSync(makeTempDir());
+            try {
+                fs.mkdirSync(path.join(dir, "base/parent"), { recursive: true });
+                fs.mkdirSync(path.join(dir, "base/other"));
+                await run(dir, outside);
+            } finally {
+                rmDir(dir);
+                rmDir(outside);
+            }
+        };
+
+        it("refuses a leaf link inside the base (also with a trailing slash) but not for LOCAL_REPO", async () => {
+            await withDirs(async (dir) => {
+                const child = path.join(dir, "base/parent/child");
+                fs.symlinkSync(path.join(dir, "base/other"), child);
+                writeAllowlist([path.join(dir, "base")]);
+                for (const value of [child, `${child}/`, `${child}/.`]) {
+                    const result = await validateMountPaths({ GROUP_DIR: value });
+                    expect(result).toStartWith("[SECURITY] Mount path blocked: GROUP_DIR");
+                    expect(result).toContain(`(${child})`);
+                }
+                expect(await validateMountPaths({ LOCAL_REPO: child })).toBeNull();
+            });
+        });
+
+        it("refuses a leaf link whose target is outside the allowlist with the allowlist error, and a dangling leaf link", async () => {
+            await withDirs(async (dir, outside) => {
+                fs.symlinkSync(outside, path.join(dir, "base/parent/out"));
+                fs.symlinkSync(path.join(dir, "base/nowhere"), path.join(dir, "base/parent/dangling"));
+                writeAllowlist([path.join(dir, "base")]);
+                expect(await validateMountPaths({ GROUP_DIR: path.join(dir, "base/parent/out") })).toContain("not in the mount allowlist");
+                expect(await validateMountPaths({ GROUP_DIR: path.join(dir, "base/parent/dangling") })).toContain("[SECURITY]");
+            });
+        });
+
+        it("accepts a real folder reached through prefix links, and a missing leaf", async () => {
+            await withDirs(async (dir, outside) => {
+                fs.mkdirSync(path.join(dir, "base/parent/child"));
+                // The allowlist entry is an alias link; "data" is a link whose container is outside every base.
+                fs.symlinkSync(path.join(dir, "base"), path.join(dir, "alias"));
+                fs.mkdirSync(path.join(outside, "groups/child"), { recursive: true });
+                fs.symlinkSync(path.join(outside, "groups"), path.join(dir, "data"));
+                writeAllowlist([path.join(dir, "alias"), path.join(dir, "data")]);
+                expect(await validateMountPaths({ GROUP_DIR: path.join(dir, "alias/parent/child") })).toBeNull();
+                expect(await validateMountPaths({ GROUP_DIR: path.join(dir, "data/child") })).toBeNull();
+                expect(await validateMountPaths({ GROUP_DIR: path.join(dir, "alias/parent/missing") })).toBeNull();
+            });
+        });
+
+        it("refuses a leaf link reached through an allowlist entry that is an alias link", async () => {
+            await withDirs(async (dir) => {
+                fs.symlinkSync(path.join(dir, "base/other"), path.join(dir, "base/parent/child"));
+                fs.symlinkSync(path.join(dir, "base"), path.join(dir, "alias"));
+                writeAllowlist([path.join(dir, "alias")]);
+                expect(await validateMountPaths({ GROUP_DIR: path.join(dir, "alias/parent/child") })).toContain("is a symlink inside");
+            });
+        });
+
+        it("refuses a value with a .. segment even when it resolves inside the base", async () => {
+            await withDirs(async (dir) => {
+                writeAllowlist([path.join(dir, "base")]);
+                const value = `${dir}/base/other/../parent`; // path.join would normalise the ..
+                expect(await validateMountPaths({ GROUP_DIR: value })).toContain("[SECURITY]");
+                expect(await findLinkedGroupDirLeaf(value)).toContain("..");
+            });
+        });
+    });
 });
 
 // ── validateCommand ────────────────────────────────────────────────────────
+
+describe("validateProjectMounts", () => {
+    const project = (entries: unknown, extra: Record<string, string> = {}) =>
+        validateProjectMounts({ PROJECT_MOUNTS: typeof entries === "string" ? entries : JSON.stringify(entries), ...extra });
+
+    it("accepts valid entries and treats an absent key or an empty list as no mounts", async () => {
+        writeAllowlist(["/srv/projects"]);
+        expect(await project([{ name: "a.b_c-1", path: "/srv/projects/a" }, { name: "b", path: "/srv/projects/b" }]))
+            .toEqual({ mounts: [{ name: "a.b_c-1", path: "/srv/projects/a" }, { name: "b", path: "/srv/projects/b" }], error: null });
+        expect(await validateProjectMounts({})).toEqual({ mounts: [], error: null });
+        expect(await project([])).toEqual({ mounts: [], error: null });
+    });
+
+    it("refuses each malformed or unsafe PROJECT_MOUNTS value with a [SECURITY] error", async () => {
+        writeAllowlist(["/srv/projects"]);
+        const ok = { name: "a", path: "/srv/projects/a" };
+        const tooMany = Array.from({ length: 201 }, (_, i) => ({ name: `p${i}`, path: `/srv/projects/p${i}` }));
+        const refused: Array<[string, Promise<{ error: string | null }>]> = [
+            ["not JSON", project("{nope")],
+            ["not an array", project({ name: "a", path: "/srv/projects/a" })],
+            ["more than 200 entries", project(tooMany)],
+            ["entry is a string", project(["/srv/projects/a"])],
+            ["entry is null", project([null])],
+            ["name is not a string", project([{ name: 1, path: "/srv/projects/a" }])],
+            ["path is not a string", project([{ name: "a", path: 1 }])],
+            ["missing path", project([{ name: "a" }])],
+            ["name starts with a dot", project([{ name: ".a", path: "/srv/projects/a" }])],
+            ["name has a slash", project([{ name: "a/b", path: "/srv/projects/a" }])],
+            ["name is dotdot", project([{ name: "..", path: "/srv/projects/a" }])],
+            ["duplicate name", project([ok, ok])],
+            ["comma in path", project([{ name: "a", path: "/srv/projects/a,src=/etc" }])],
+            ["quote in path", project([{ name: "a", path: '/srv/projects/a"b' }])],
+            ["newline in path", project([{ name: "a", path: "/srv/projects/a\nb" }])],
+            ["path outside the allowlist", project([{ name: "a", path: "/etc" }])],
+            ["dotdot escape from the allowlist", project([{ name: "a", path: "/srv/projects/../../etc" }])],
+            ["workspace is the projects root", project([ok], { WORKSPACE_PATH: "/workspace/projects" })],
+            ["workspace is below the projects root", project([ok], { WORKSPACE_PATH: "/workspace/projects/x/../x" })],
+            ["workspace is the projects root with an empty list", project([], { WORKSPACE_PATH: "/workspace/projects" })],
+        ];
+        for (const [label, pending] of refused) {
+            const { error } = await pending;
+            expect({ label, error: error?.startsWith("[SECURITY]") }).toEqual({ label, error: true });
+        }
+        // The same workspace without the key keeps starting as before.
+        expect(await validateProjectMounts({ WORKSPACE_PATH: "/workspace/projects" })).toEqual({ mounts: [], error: null });
+    });
+
+    it("accepts a missing, dangling or non-directory-parent entry inside the allowlist (skipped at start) but still refuses a missing path outside it", async () => {
+        const dir = fs.realpathSync(makeTempDir());
+        try {
+            writeAllowlist([dir]);
+            fs.writeFileSync(path.join(dir, "file"), "x");
+            fs.symlinkSync(path.join(dir, "nowhere"), path.join(dir, "dangling"));
+            const inside = ["dangling", "absent/deeper", "file/child"].map((rel, i) => ({ name: `m${i}`, path: path.join(dir, rel) }));
+            expect(await project(inside)).toEqual({ mounts: inside, error: null });
+            expect((await project([{ name: "a", path: "/nowhere-outside/x" }])).error).toStartWith("[SECURITY]");
+            // A link followed by ".." lands outside the allowlist, though the lexical path stays inside.
+            const outside = fs.realpathSync(makeTempDir());
+            try {
+                fs.mkdirSync(path.join(outside, "private/deep"), { recursive: true });
+                fs.mkdirSync(path.join(outside, "z"));
+                fs.symlinkSync(path.join(outside, "private/deep"), path.join(dir, "link"));
+                expect((await project([{ name: "a", path: `${dir}/link/../z` }])).error).toStartWith("[SECURITY]");
+                expect((await project([{ name: "a", path: `${dir}/link/../absent` }])).error).toStartWith("[SECURITY]");
+            } finally {
+                rmDir(outside);
+            }
+        } finally {
+            rmDir(dir);
+        }
+    });
+});
+
+describe("validateProjectMounts linked entries", () => {
+    const project = (entries: Array<{ name: string; path: string }>) => validateProjectMounts({ PROJECT_MOUNTS: JSON.stringify(entries) });
+
+    it("accepts a link inside the base whatever its target, and still follows a link in a prefix outside the base", async () => {
+        const dir = fs.realpathSync(makeTempDir());
+        const outside = fs.realpathSync(makeTempDir());
+        try {
+            fs.mkdirSync(path.join(dir, "base/sibling"), { recursive: true });
+            fs.mkdirSync(path.join(dir, "base/real"));
+            fs.symlinkSync(path.join(dir, "base/sibling"), path.join(dir, "base/to-sibling"));
+            fs.symlinkSync(outside, path.join(dir, "base/to-outside"));
+            // The allowlist entry itself is reached through a link outside every base.
+            fs.symlinkSync(path.join(dir, "base"), path.join(dir, "alias"));
+            writeAllowlist([path.join(dir, "alias")]);
+            const linked = ["to-sibling", "to-outside"].map((rel) => ({ name: rel, path: path.join(dir, "base", rel) }));
+            expect(await project(linked)).toEqual({ mounts: linked, error: null });
+            const viaAlias = [{ name: "real", path: path.join(dir, "alias/real") }];
+            expect(await project(viaAlias)).toEqual({ mounts: viaAlias, error: null });
+            // An entry that is not linked and outside the allowlist is still refused.
+            expect((await project([{ name: "x", path: outside }])).error).toStartWith("[SECURITY]");
+        } finally {
+            rmDir(dir);
+            rmDir(outside);
+        }
+    });
+
+    it("findLinkInsideAllowlist reports a link inside a base (also dangling) and ignores links outside every base", async () => {
+        const dir = fs.realpathSync(makeTempDir());
+        try {
+            fs.mkdirSync(path.join(dir, "base/real"), { recursive: true });
+            fs.symlinkSync(path.join(dir, "base"), path.join(dir, "alias"));
+            fs.symlinkSync(path.join(dir, "base/real"), path.join(dir, "base/link"));
+            fs.symlinkSync(path.join(dir, "base/nowhere"), path.join(dir, "base/dangling"));
+            writeAllowlist([path.join(dir, "alias")]);
+            expect(await findLinkInsideAllowlist(path.join(dir, "base/link"))).toBe(path.join(dir, "base/link"));
+            expect(await findLinkInsideAllowlist(path.join(dir, "base/dangling/x"))).toBe(path.join(dir, "base/dangling"));
+            expect(await findLinkInsideAllowlist(path.join(dir, "alias/real"))).toBeNull();
+            expect(await findLinkInsideAllowlist(path.join(dir, "base/absent"))).toBeNull();
+        } finally {
+            rmDir(dir);
+        }
+    });
+});
 
 describe("validateCommand", () => {
     it("rejects a command that exceeds the 8192-byte length limit", async () => {

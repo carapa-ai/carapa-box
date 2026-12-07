@@ -87,6 +87,7 @@ const realModules = {
     client: { ...(await import("../compose/client.js")) },
     networkPolicy: { ...(await import("../network-policy.js")) },
     logger: { ...(await import("../logger.js")) },
+    security: { ...(await import("../security.js")) },
 };
 
 mock.module("../tmux-session.js", () => {
@@ -256,6 +257,7 @@ afterAll(() => {
     mock.module("../compose/client.js", () => realModules.client);
     mock.module("../network-policy.js", () => realModules.networkPolicy);
     mock.module("../logger.js", () => realModules.logger);
+    mock.module("../security.js", () => realModules.security);
     if (savedEnableTmux !== undefined) process.env.ENABLE_SANDBOX_TMUX = savedEnableTmux;
     else delete process.env.ENABLE_SANDBOX_TMUX;
     if (savedToken !== undefined) process.env.CARAPA_BOX_API_TOKEN = savedToken;
@@ -465,9 +467,10 @@ describe("Routing — /api/tmux/*", () => {
     });
 
     it("POST /api/tmux/zzz (unknown sub-route) → falls through", async () => {
-        const res = await handleBunRequest(req("POST", "/api/tmux/zzz", {}));
-        // Falls through to MCP path → 406 (Accept header missing on POST
-        // → MCP transport's strict check). The point: it's not a
+        const res = await handleBunRequest(req("POST", "/api/tmux/zzz", { jsonrpc: "2.0", id: 1, method: "tools/list" }));
+        // Falls through to the 2025 MCP path → 406 (Accept header missing on POST
+        // → MCP transport's strict check). The body must be JSON-RPC: a bare `{}`
+        // is routed to the 2026-07-28 handler, which answers 400. The point: it's not a
         // 401/403/200 from the tmux surface.
         expect(res.status).toBe(406);
     });

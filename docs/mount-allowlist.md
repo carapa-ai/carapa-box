@@ -28,6 +28,7 @@ allowlist before calling `docker compose up`.
 caller → sandbox_start(env: {LOCAL_REPO: "/home/user/project", ...})
        → filterEnvPassthrough()   ← filters which env KEYS pass through
        → validateMountPaths()     ← validates env VALUES against allowlist
+       → validateProjectMounts()  ← validates PROJECT_MOUNTS (when the stack allows the key)
        → prepareSandboxDirectory() ← creates/checks workspace and IPC as controller UID/GID
        → startStack()             ← docker compose up (only if allowed)
 ```
@@ -41,6 +42,106 @@ caller → sandbox_start(env: {LOCAL_REPO: "/home/user/project", ...})
   `allowed` base directories
 - Returns an error string if any path is outside the allowlist, `null` if OK
 - Called in `sandbox_start` (`src/tools/register.ts`) before workspace/IPC directory preparation and `startStack()`
+
+### Board data directory (`CARAPA_DATA_DIR`)
+
+The group folders and the sandbox IPC tree belong to the Board data directory
+that this box serves (`CARAPA_DATA_DIR` in the Box `.env`) or, on a box that
+hosts placed projects, to `CARAPA_BOX_GROUPS_ROOT` (the target of `@group/...`
+references). They are mountable **without** an allowlist entry, but only
+through the keys that carry them, so these folders can live outside every
+allowlisted (agent-visible) folder. A groups root below is
+`$CARAPA_DATA_DIR/groups` or `$CARAPA_BOX_GROUPS_ROOT`:
+
+| Key | Box-owned root it may use |
+| --- | --- |
+| `GROUP_DIR` | a folder inside a groups root |
+| `PROJECT_MOUNTS` entries | a folder inside a groups root |
+| `IPC_MOUNT` | the IPC root: Box `IPC_MOUNT`, else `$CARAPA_DATA_DIR/data/ipc` |
+| `LOCAL_REPO` | a folder inside a groups root only when it equals `GROUP_DIR` (Board's default workspace for a project without a repository) |
+| `sandbox_git` `localRepo` (remote operations) | a folder inside a groups root only when it is the workspace the running sandbox mounts; git then gets that pinned volume subpath |
+| `AGENT_HOME`, `EXTRA_MOUNT_N`, other `LOCAL_REPO` values, stack-declared mounts, linked-repository pushes (hook output, agent-written) | none: allowlist only |
+
+A project setting (repository location, extra mounts) therefore cannot point a
+sandbox at another project's group folder. `GROUP_DIR` and `PROJECT_MOUNTS`
+get single group folders; the `groups` directory itself is refused unless an
+allowlist entry covers it (see
+[`GROUP_DIR`: own folder or parent `groups/`](#group_dir-own-folder-or-parent-groups)).
+Symlink checks, the by-path bind guard and the provider-credentials exclusion
+treat these roots like allowlist bases. A containerised Box should mount
+the groups roots and the IPC root read-only at their host paths, like the
+allowlisted workspaces, so it can see symlinks in them; a root it cannot see
+is resolved lexically, as an unseen allowlist entry is.
+
+### Project mounts (`PROJECT_MOUNTS`)
+
+`PROJECT_MOUNTS` is a JSON array of `{ "name": string, "path": string }`. Each
+entry is mounted read-only at `/workspace/projects/<name>` in the agent sandbox,
+with no fixed number of entries. The key is honored only when the stack's
+`env-passthrough.yaml` lists it (`stacks/carapa-bot` does). CarapaBox consumes
+the value; it is not set in the container's environment, and `sandbox_exec`
+drops it.
+
+`validateProjectMounts(env)` in `src/security.ts` runs in `sandbox_start` next to
+`validateMountPaths`, before any container is stopped or started, and returns a
+`[SECURITY]` error when:
+
+- the value is not a JSON array, or has more than 200 entries;
+- an entry is not an object with string `name` and `path`;
+- a `name` does not match `^[A-Za-z0-9][A-Za-z0-9._-]*$`, or is duplicated;
+- a `path` contains a character matched by `UNSAFE_MOUNT_CHARS`, or is refused by `isMountPathAllowed`;
+- `WORKSPACE_PATH` is `/workspace/projects` or below it (checked whenever the key is present, even with an empty list).
+
+`projects` is a reserved extra-mount name (like `ipc` and `group`). Entries are
+host paths; `@group/...` references are not resolved here.
+
+An entry whose path does not exist, is a dangling link, or is not a directory
+is **skipped, not fatal** (provided its nearest existing ancestor is allowed; a
+missing path outside the allowlist is still refused): the start continues and the `sandbox_start` result lists the skipped
+names, so one deleted project folder cannot block the sandbox. Every remaining
+entry is pinned like the other mounts (`pinMountSource`, per-base bind volume,
+`nocopy`, volume subpath, part of the returned pins) and never mounted by path.
+
+An entry reached **through a symlink** is skipped too. The entry path is walked
+like `resolveMountPath` does; a symlink whose containing directory (the
+canonical path walked so far) is at or inside a resolved allowlist base makes
+the entry a "linked entry", whatever its target. Reason: a sandbox that mounts a
+parent folder read-write could replace a child's folder with a link to any
+allowlisted directory (for example another user's group folder). A linked entry
+is never pinned and its name is listed in the `sandbox_start` result (no
+per-entry reason). It does not fail the start, so one sandbox cannot block other
+users' mains. Links in a prefix outside every base (a groups root reached
+through a linked data dir, an allowlist entry that is itself a link alias) keep
+working. Entries with a `..` segment keep the checks above unchanged.
+
+The chain is: `findLinkInsideAllowlist` (`src/security.ts`) in
+`validateProjectMounts` (accepts a linked entry) and `pinSandboxMounts` (skips
+it), then `pinMountSource(path, { refuseLinksInsideBase: true })` and
+`verifyPinnedMounts` for `PROJECT_MOUNT_*` pins right before `up` (both throw a
+`[SECURITY]` error for a link planted after the skip check, so the start fails
+closed with nothing mounted), then Docker's volume subpath, opened without
+following links on every container start. Other mount keys are unchanged.
+
+Limit: if an allowlist base itself contains a link that leads to the groups root
+(base `/home/u` with `/home/u/data -> /mnt/data`), every project mount below it
+is skipped. Allowlist the canonical path (`/mnt/data`) and send canonical paths
+instead.
+
+`pinSandboxMounts` (`src/sandbox-mounts.ts`) writes the mounts to
+`<state dir>/project-mounts/<project>.yml` (`CARAPA_BOX_STATE_DIR`, default
+`generated/`), attached to the service that mounts `/workspace/group`.
+`execCompose` adds that file to `COMPOSE_FILE`, so the ingress-migrated model
+(rewritten from it on every start with ingress on) carries the mounts as well.
+A start that does not rewrite the migrated model (ingress off) ignores an older
+one when this start has project mounts (the migrated model would replace
+`COMPOSE_FILE` and drop them) or when it still holds `/workspace/projects/`
+mounts (it would bring back mounts this start dropped). The first check uses the
+pins of this start, not a leftover file. Any other migrated model is used as
+before. The file is outside the stacks directory (read-only to
+CarapaBox) and the agent container, is rewritten on every `sandbox_start`, and is
+deleted when the key is absent or the list is empty. A caller `COMPOSE_FILE`
+cannot name it. Mounts change only on a container start. Runner-managed native
+hosts (`src/runner/`) ignore the key.
 
 ## Configuration
 
@@ -120,6 +221,10 @@ through `/home/ubuntu`.
 | Credentials and history | Shared (OAuth sessions, CLI history) | Separate |
 | Effect of a compromised or careless project | Can alter what the other projects execute on their next start | Contained to the project |
 
+The same applies to the host: what a sandbox writes under a shared directory
+must never be executed there. See
+[Trust boundary: shared volumes on the host](./security-policies.md#trust-boundary-shared-volumes-on-the-host).
+
 ### `GROUP_DIR`: own folder or parent `groups/`
 
 - **Default, including main agents:** `GROUP_DIR` is the project's own group
@@ -130,8 +235,32 @@ through `/home/ubuntu`.
 - **Parent `groups/` directory (admin option):** if an admin points `GROUP_DIR`
   at the directory that contains all group folders, that sandbox gets write
   access to **every** project's group folder, including their `.agent/rules` and
-  `.agent/skills`. It must be inside the mount allowlist like any other
-  `GROUP_DIR`, so list the parent only on a host where that reach is intended.
+  `.agent/skills`. It needs a mount-allowlist entry covering the parent (the
+  [Board data directory](#board-data-directory-carapa_data_dir) grant covers
+  single group folders only), so list the parent only on a host where that
+  reach is intended.
+- **`GROUP_DIR` must not be a symlink inside the allowlist.** A sandbox that
+  mounts the parent folder can rename a child project's folder and put a link
+  with that name in its place, which would make the child's sandbox mount the
+  link target read-write. A start is therefore refused when the last component
+  of `GROUP_DIR` is a symlink and the directory containing it is at or inside an
+  allowlist base or the Box-owned groups root (value normalised first: trailing `/` and `.` segments do not
+  hide it). A missing folder is fine (it is created at start). The refusal is
+  returned by `sandbox_start` before anything is stopped or mounted:
+  `[SECURITY] Mount path blocked: GROUP_DIR "<value>" is a symlink inside the mount allowlist (<linked path>). Replace the link with the real directory.`
+  The same check runs again when the mounts are pinned and right before
+  `docker compose up`. Operator fix: replace the link with the real directory
+  (or a bind mount). Retrying with the link still in place is refused again.
+  - Links earlier in the path are not examined (an allowlist entry that is an
+    alias, a linked data directory on the way to `groups/`), so such hosts keep
+    starting. A link whose containing directory is outside every allowlist base
+    keeps working.
+  - Limits: a sandbox that can already write `groups/` or an ancestor (the
+    "parent `groups/`" option above, or a repository placed there) can plant a
+    link in a prefix component; it already writes every group folder. A project
+    whose own group folder is a link inside the allowlist (for example
+    `groups/foo -> /mnt/big/foo`) no longer starts. A `GROUP_DIR` containing a
+    `..` segment is refused even if it would resolve inside the allowlist.
 
 ### Recommendation
 
@@ -156,6 +285,9 @@ Currently validated (defined in `MOUNT_PATH_ENV_KEYS` in `src/security.ts`):
 Other env vars (`WORKSPACE_PATH`, `DEFAULT_BRANCH`, `GIT_REPO`) are either
 container-internal paths, URLs, or non-path values and don't need mount
 validation.
+
+`GROUP_DIR` must not be a symlink inside the allowlist (see
+[`GROUP_DIR`: own folder or parent `groups/`](#group_dir-own-folder-or-parent-groups)).
 
 `COMPOSE_FILE` is different: it makes `docker compose` load host files, which
 would bypass the allowlist. A caller-supplied `COMPOSE_FILE` in `sandbox_start`

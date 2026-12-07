@@ -12,12 +12,14 @@ import {
     reserveIngressPort,
     waitIngressRoute,
 } from './ingress.js';
+import { logger } from './logger.js';
 import {
     appNginxRoutePresent,
     checkAppNginxHostname,
     configuredNginxProxyDomains,
     listNginxProxyUrls,
     nginxProxyEnabled,
+    refreshAppNginxRoute,
     setAppNginxRoute,
 } from './nginx-proxy.js';
 
@@ -48,40 +50,43 @@ function publicationFile(
         throw new Error('Invalid app publication identity');
     return path.join(directory, 'publications', project, `${id}.json`);
 }
+async function readPublication(
+    directory: string,
+    project: string,
+    id: string,
+): Promise<AppPublication> {
+    const value = JSON.parse(
+        await fs.readFile(publicationFile(directory, project, id), 'utf8'),
+    ) as AppPublication;
+    if (
+        value.id !== id ||
+        typeof value.enabled !== 'boolean' ||
+        !isValidIngressIdentifier(value.service) ||
+        !Number.isInteger(value.targetPort) ||
+        value.targetPort < 1024 ||
+        value.targetPort > 65535 ||
+        value.targetPort === 2222 ||
+        !Number.isInteger(value.port) ||
+        value.port < 1024 ||
+        value.port > 65535
+    )
+        throw new Error('Invalid app publication state');
+    return value;
+}
+
 export async function readPublications(
     directory: string,
     project: string,
 ): Promise<AppPublication[]> {
     const parent = path.dirname(publicationFile(directory, project, 'app'));
-    const names = await fs.readdir(parent).catch((error: any) => {
+    const names = await fs.readdir(parent).catch((error: NodeJS.ErrnoException) => {
         if (error.code === 'ENOENT') return [];
         throw error;
     });
     return Promise.all(
         names
             .filter((name) => name.endsWith('.json'))
-            .map(async (name) => {
-                const value = JSON.parse(
-                    await fs.readFile(
-                        publicationFile(directory, project, name.slice(0, -5)),
-                        'utf8',
-                    ),
-                ) as AppPublication;
-                if (
-                    value.id !== name.slice(0, -5) ||
-                    typeof value.enabled !== 'boolean' ||
-                    !isValidIngressIdentifier(value.service) ||
-                    !Number.isInteger(value.targetPort) ||
-                    value.targetPort < 1024 ||
-                    value.targetPort > 65535 ||
-                    value.targetPort === 2222 ||
-                    !Number.isInteger(value.port) ||
-                    value.port < 1024 ||
-                    value.port > 65535
-                )
-                    throw new Error('Invalid app publication state');
-                return value;
-            }),
+            .map((name) => readPublication(directory, project, name.slice(0, -5))),
     );
 }
 
@@ -103,6 +108,71 @@ export async function projectPublishedHostnames(project: string): Promise<string
 
 // Serializes intent changes and hostname allocation in the persistent controller.
 let mutationTail: Promise<unknown> = Promise.resolve();
+function serializePublicationMutation<T>(operation: () => Promise<T>): Promise<T> {
+    const result = mutationTail.then(operation, operation);
+    mutationTail = result.catch(() => {});
+    return result;
+}
+
+/**
+ * Re-render nginx routes for all enabled app publications that have a hostname.
+ * Unchanged files are not rewritten and nginx is not reloaded for them.
+ */
+export async function reconcileAppPublicationRoutes(
+    deps = {
+        directory: ingressDirectory(),
+        enabled: ingressEnabled,
+        proxyEnabled: nginxProxyEnabled,
+        refreshRoute: refreshAppNginxRoute,
+    },
+): Promise<void> {
+    if (!deps.enabled() || !deps.proxyEnabled()) return;
+    const root = path.join(deps.directory, 'publications');
+    const projects = await fs
+        .readdir(root, { withFileTypes: true })
+        .catch((error: NodeJS.ErrnoException) => {
+            if (error.code === 'ENOENT') return [];
+            throw error;
+        });
+    for (const entry of projects) {
+        if (!entry.isDirectory() || !isValidIngressIdentifier(entry.name)) continue;
+        const project = entry.name;
+        let files: string[];
+        try {
+            files = (await fs.readdir(path.join(root, project))).filter((name) =>
+                name.endsWith('.json'),
+            );
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+            logger.warn({ project, err: error }, 'Could not list app publications');
+            continue;
+        }
+        for (const fileName of files) {
+            const id = fileName.slice(0, -5);
+            try {
+                await serializePublicationMutation(async () => {
+                    let publication: AppPublication;
+                    try {
+                        publication = await readPublication(deps.directory, project, id);
+                    } catch (error) {
+                        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+                        throw error;
+                    }
+                    if (!publication.enabled || !publication.hostname) return;
+                    await deps.refreshRoute(project, publication.id, {
+                        hostname: publication.hostname,
+                        port: publication.port,
+                    });
+                });
+            } catch (error) {
+                logger.warn(
+                    { project, id, err: error },
+                    'Could not reconcile app publication nginx route',
+                );
+            }
+        }
+    }
+}
 export async function controlAppPublication(
     project: string,
     request: PublicationRequest,
@@ -252,6 +322,12 @@ export async function controlAppPublication(
             ? request.hostname?.trim().toLowerCase().replace(/\.$/, '') ||
               `${defaultLabel}.${configuredNginxProxyDomains()[0]}`
             : undefined;
+        // A publication may keep its own earlier stored hostname (enabled or
+        // disabled) under the reserved-label rule; syntax and other-route checks
+        // still run in checkAppNginxHostname.
+        const ownHostnames = previous?.hostname
+            ? [...(request.ownHostnames ?? []), previous.hostname]
+            : request.ownHostnames;
         // Reject an unavailable hostname before revoking or replacing anything,
         // so a refused name never takes the current publication offline.
         if (hostname)
@@ -259,7 +335,7 @@ export async function controlAppPublication(
                 project,
                 request.id,
                 hostname,
-                request.ownHostnames,
+                ownHostnames,
             );
         const port = await deps.reserve({
             project,
@@ -286,7 +362,7 @@ export async function controlAppPublication(
                 project,
                 request.id,
                 hostname
-                    ? { hostname, port, ownHostnames: request.ownHostnames }
+                    ? { hostname, port, ownHostnames }
                     : undefined,
             );
             await atomicJson(file, next);
@@ -298,7 +374,5 @@ export async function controlAppPublication(
         }
         return describe(next);
     };
-    const result = mutationTail.then(operation, operation);
-    mutationTail = result.catch(() => {});
-    return result;
+    return serializePublicationMutation(operation);
 }

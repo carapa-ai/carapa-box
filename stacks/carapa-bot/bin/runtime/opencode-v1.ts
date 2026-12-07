@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { RunContext } from './contracts';
 import { atomicWrite } from './files';
+import { relayMcpServers, type HttpMcpServer } from './carapa-mail';
 import { createRunV1Writer, RunV1Writer } from './run-v1';
 import { terminateProcessTree } from './processes';
 
@@ -15,6 +16,9 @@ const string = (...values: unknown[]): string =>
   values.find((value): value is string => typeof value === 'string') || '';
 const number = (value: unknown): number | undefined =>
   typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+
+/** Board MCP for every run; relayMcpServers() leaves it out because each harness adds it itself. */
+const BOARD_MCP_SERVER: HttpMcpServer = { name: 'carapa-board', url: 'http://api-relay:8080/mcp-relay/mcp/carapa-board' };
 
 export function effectiveOpenCodeModel(value: unknown): string {
   const item = record(value);
@@ -41,14 +45,24 @@ export function openCodeRunCommand(context: {
  * Turns on OpenCode's language servers without its runtime downloads, which
  * would land in the shared home. Built-ins use servers the image installs; the
  * shared tsc replaces its npm TypeScript server. Project opencode.json wins.
+ *
+ * The run's relay MCP servers go into the generated config's `mcp` block. When
+ * the user set OPENCODE_CONFIG, their file stays as is and the block travels in
+ * OPENCODE_CONFIG_CONTENT, which OpenCode merges after it.
  */
-export function openCodeEnv(env: Record<string, string>): Record<string, string> {
+export function openCodeEnv(env: Record<string, string>, mcpServers: HttpMcpServer[] = []): Record<string, string> {
   const result = { OPENCODE_DISABLE_LSP_DOWNLOAD: 'true', ...env };
-  if (env.OPENCODE_CONFIG) return result;
+  const mcp = Object.fromEntries(mcpServers.map(({ name, url }) => [name, { type: 'remote', url }]));
+  if (env.OPENCODE_CONFIG) {
+    if (!mcpServers.length) return result;
+    let content: JsonRecord = {};
+    try { content = record(JSON.parse(env.OPENCODE_CONFIG_CONTENT || '{}')); } catch { return result; }
+    return { ...result, OPENCODE_CONFIG_CONTENT: JSON.stringify({ ...content, mcp: { ...record(content.mcp), ...mcp } }) };
+  }
   const lsp = Bun.which('tsc', { PATH: env.PATH ?? '' })
     ? { typescript: { command: ['tsc', '--lsp', '--stdio'], extensions: ['.ts', '.mts', '.cts', '.tsx', '.js', '.mjs', '.cjs', '.jsx'] } }
     : {};
-  const config = JSON.stringify({ lsp });
+  const config = JSON.stringify({ lsp, ...(mcpServers.length ? { mcp } : {}) });
   const path = join(env.TMPDIR || tmpdir(), `carapa-opencode-${createHash('sha256').update(config).digest('hex').slice(0, 12)}.json`);
   if (!existsSync(path)) atomicWrite(path, config);
   return { ...result, OPENCODE_CONFIG: path };
@@ -240,7 +254,7 @@ export async function runOpenCodeNative(context: RunContext, command: string[]):
   const rawPath = join(context.runDir, 'opencode.raw.jsonl');
   const writer = createRunV1Writer(context, 'opencode');
   const adapter = new OpenCodeRunV1Adapter(writer, context.args.model.trim(), Boolean(context.args.sessionId), `opencode-${context.runTag}-message-1`);
-  const env = openCodeEnv(context.env);
+  const env = openCodeEnv(context.env, [BOARD_MCP_SERVER, ...await relayMcpServers()]);
   const run = async (command: string[]): Promise<number> => {
     let pending = Buffer.alloc(0);
     const child = spawn(command[0], command.slice(1), { cwd: context.cwd, env, stdio: ['ignore', 'pipe', 'inherit'] });

@@ -1,7 +1,8 @@
 import path from "node:path";
 import fsp from "node:fs/promises";
 import { parse as parseYaml } from "yaml";
-import { ensureBaseVolume, MOUNT_PATH_ENV_KEYS, mountVolumeName, pinMountSource, type DockerRunner, type MountPin } from "./security.js";
+import { ensureBaseVolume, findLinkInsideAllowlist, groupDirLinkError, MOUNT_PATH_ENV_KEYS, mountKeyScopes, mountVolumeName, pinMountSource, validateProjectMounts, type DockerRunner, type MountPin, type PinnedMount } from "./security.js";
+import { writeProjectMountsCompose, type PinnedProjectMount } from "./project-mounts.js";
 
 const STACK_MOUNTS_FILE = "stack-mounts.yaml";
 
@@ -50,6 +51,10 @@ async function loadStackMounts(stackDir: string, composeEnv: Record<string, stri
  * compose, creating the per-base bind volumes. Unset EXTRA slots and GROUP_DIR use a
  * box-owned volume for the stack directory (subpath "empty"). Throws on any
  * failure; nothing is exported as a host path.
+ *
+ * PROJECT_MOUNTS entries become read-only volume subpaths in a generated
+ * Compose file, rewritten (or removed) on every call. An entry whose directory
+ * is missing is skipped and its name returned in skippedProjectMounts.
  */
 export async function pinSandboxMounts(
     composeEnv: Record<string, string>,
@@ -57,16 +62,19 @@ export async function pinSandboxMounts(
     stackDirHost: string,
     docker: DockerRunner,
     stackDir: string = stackDirHost,
-): Promise<{ env: Record<string, string>; pins: MountPin[] }> {
+): Promise<{ env: Record<string, string>; pins: MountPin[]; skippedProjectMounts: string[] }> {
     const env: Record<string, string> = {};
     const pins: MountPin[] = [];
     const volumes = new Map<string, string>();
-    const pinMount = async (key: string, value: string): Promise<void> => {
-        const pinned = await pinMountSource(value);
+    const record = (key: string, value: string, pinned: PinnedMount): void => {
         volumes.set(pinned.volume, pinned.base);
+        pins.push({ key, value, base: pinned.base, subpath: pinned.subpath });
+    };
+    const pinMount = async (key: string, value: string): Promise<void> => {
+        const pinned = await pinMountSource(value, { scopes: mountKeyScopes(key, value, composeEnv.GROUP_DIR) });
+        record(key, value, pinned);
         env[`${key}_VOLUME`] = pinned.volume;
         env[`${key}_SUBPATH`] = pinned.subpath;
-        pins.push({ key, value, base: pinned.base, subpath: pinned.subpath });
     };
     for (const key of MOUNT_PATH_ENV_KEYS) {
         const configured = composeEnv[key];
@@ -80,11 +88,31 @@ export async function pinSandboxMounts(
             continue;
         }
         const value = key === "IPC_MOUNT" ? path.join(configured, projectName) : configured;
+        if (key === "GROUP_DIR") {
+            const linked = await groupDirLinkError(value);
+            if (linked) throw new Error(linked);
+        }
         await pinMount(key, value);
     }
     for (const mount of await loadStackMounts(stackDir, composeEnv)) {
         await pinMount(`MOUNT_${mount.name}`, mount.path);
     }
+    const requested = await validateProjectMounts(composeEnv);
+    if (requested.error) throw new Error(requested.error);
+    const projectMounts: PinnedProjectMount[] = [];
+    const skippedProjectMounts: string[] = [];
+    for (const mount of requested.mounts) {
+        // Missing, dangling, non-directory and linked entries never reach the pin.
+        if (await findLinkInsideAllowlist(mount.path) !== null
+            || !await fsp.stat(mount.path).then((stat) => stat.isDirectory(), () => false)) {
+            skippedProjectMounts.push(mount.name);
+            continue;
+        }
+        const pinned = await pinMountSource(mount.path, { refuseLinksInsideBase: true, scopes: ["groups"] });
+        record(`PROJECT_MOUNT_${mount.name}`, mount.path, pinned);
+        projectMounts.push({ name: mount.name, volume: pinned.volume, subpath: pinned.subpath });
+    }
     for (const [volume, base] of volumes) await ensureBaseVolume(base, volume, docker);
-    return { env, pins };
+    await writeProjectMountsCompose(stackDir, projectName, composeEnv.COMPOSE_FILE, projectMounts);
+    return { env, pins, skippedProjectMounts };
 }

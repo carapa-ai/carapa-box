@@ -281,6 +281,8 @@ CarapaBox holds the Docker socket. If an agent could reach CarapaBox directly, a
 
 Do not add a `sandbox-relay` service entry to agent relay-client configs (`relay-clients/carapa-bot.json`, etc.).
 
+For MCP connections the api-relay holds the OAuth tokens and uses them only for sandbox calls of the listed projects and, through file intents with no relay HTTP route, for Board's read-only MCP App view fetch (`initialize`, `tools/list`, `resources/read`; never `tools/call`), which the Board API token can request; see [docs/mcp-connections.md](docs/mcp-connections.md).
+
 ---
 
 ## Audit Log Integrity

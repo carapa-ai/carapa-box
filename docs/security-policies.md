@@ -152,7 +152,27 @@ relay_private_hosts:
     dst: 10.44.0.1/32
 ```
 
-`host` must be an exact hostname (no wildcard, no leading dot, no IP literal). `dst` must be a single IPv4/IPv6 address or CIDR inside the private ranges that squid otherwise blocks; the name must resolve inside it. Invalid entries are skipped with a warning and never widen into a broader rule. Squid then allows only `CONNECT` on port 443 from the api-relay IPs to that host when it resolves inside `dst`, and denies the host for every other source before any base/stack allow (so a wildcard such as `.ex.test` cannot admit sandboxes). The host is removed from the base and per-stack ACLs. Without known relay IPs only the deny is emitted. Every other private destination stays blocked by `!private_dst`. The api-relay SNI bridge refuses these hosts too, exactly like `relay_domains`, so a sandbox cannot open a raw TLS tunnel from the relay's IP.
+`host` must be an exact hostname (no wildcard, no leading dot, no IP literal). `dst` must be a single IPv4/IPv6 address or CIDR inside the private ranges that squid otherwise blocks; the name must resolve inside it. Invalid entries are skipped with a warning and never widen into a broader rule. Squid then allows only `CONNECT` on port 443 from the api-relay IPs to that host when it resolves inside `dst`, and denies the host for every other source before any base/stack allow (so a wildcard such as `.ex.test` cannot admit sandboxes). The host is removed from the base and per-stack ACLs. Without known relay IPs only the deny is emitted.
+
+An entry may set `exclusive: false` (boolean, default `true`) when other sources must keep the access they already have, e.g. a develop host that sandboxes reach through their own published-host rules:
+
+```yaml
+relay_private_hosts:
+  - host: app.dev.ex.test
+    dst: 10.44.0.5/32
+    exclusive: false
+```
+
+A non-exclusive entry emits only the relay allow (still ahead of the `relay_domains` deny). It adds no deny line and does not remove the host from the base/per-stack ACLs, so every other source is treated as if the entry did not exist (`!private_dst` blocking, own published hosts, `all_published_hosts_projects`). Without known relay IPs it grants nothing. A non-boolean `exclusive` makes the entry invalid (skipped with a warning). If one host is listed with both values, all its entries are exclusive. The SNI bridge refuses non-exclusive hosts as well. Every other private destination stays blocked by `!private_dst`. The api-relay SNI bridge refuses these hosts too, exactly like `relay_domains`, so a sandbox cannot open a raw TLS tunnel from the relay's IP.
+
+Each running project's sandbox containers (by their address on the project network or on the shared `agent_egress` network) may `CONNECT` on port 443 to the exact hostnames the host nginx serves for that project (its project route and its enabled app publications), although they resolve to a private address; loopback, link-local and metadata destinations stay blocked. Other projects' names are denied. The base policy may widen this for named projects with `all_published_hosts_projects` (compose project names, e.g. the main agent's sandbox):
+
+```yaml
+all_published_hosts_projects:
+  - carapa-brain-main
+```
+
+The sandboxes of a listed project may then open every running project's published hostnames under the same restrictions. Invalid names are skipped with a warning.
 
 ### MCP tool
 
@@ -249,3 +269,63 @@ sandbox_exec request
 ```
 
 Command policies are evaluated per-request (WASM, microseconds). Network policies are applied once when the config changes (squid reconfigure). Both produce audit log entries.
+
+### Trust boundary: shared volumes on the host
+
+Sandbox isolation ends at the volumes a sandbox shares with the host. Whatever an agent writes there is still on the host afterwards, and it runs if anything on the host executes it, outside every sandbox.
+
+**The rule: every path a sandbox can write is untrusted input on the host.** Reading and copying from it is fine. Executing from it is not, and the sandbox does not cover that.
+
+A standard stack (`stacks/carapa-bot/docker-compose.yml`, see [mount-allowlist.md](./mount-allowlist.md)) lets the sandbox write:
+
+- `LOCAL_REPO`, mounted at `WORKSPACE_PATH`: the repository, including `.git`, `.agent/` and any worktrees. In `GIT_REPO` mode (`docker-compose.git.yml`) this is a named Docker volume, with the same rule for anything you copy out of it;
+- `GROUP_DIR`, mounted at `/workspace/group`;
+- `IPC_MOUNT`, mounted at `/workspace/ipc`;
+- `AGENT_HOME`, mounted at `/home/ubuntu`. The read-only copy at `/opt/carapa/agent-home` is the same files;
+- any further mount a stack declares in `stack-mounts.yaml` without `read_only`.
+
+`EXTRA_MOUNT_1` and `EXTRA_MOUNT_2` are mounted read-only, but their content is whatever the host folder holds.
+
+#### What counts as executing
+
+Much of it is implicit. On the host, none of these may run against a writable path:
+
+- **Git** in that directory: hooks (`.git/hooks`, or a directory named by `core.hooksPath` in `.git/config`) and programs named in config (`core.fsmonitor`, filters, diff and merge drivers, `core.sshCommand`, aliases).
+- **An editor or IDE** opening the folder: task files, workspace settings, extensions recommended by the folder, and linters or formatters whose configuration is code.
+- **Package managers and build tools**: install scripts, build scripts, `Makefile`s and plugins.
+- **Shell integrations**: a prompt that shows Git status (it runs `git status`), and per-directory environment loaders.
+- **`docker compose`** or other tooling fed with a compose file, env file or Dockerfile from there.
+- **The project's own scripts and binaries**, and shell rc files or tool settings under an agent home.
+
+#### How CarapaBox keeps to this
+
+- **Repo-owned hooks run in the container.** `.agent/worktree-*.sh` hooks run through `runWorktreeHook` in `src/tools/register.ts` (`docker compose exec` in the sandbox service, see [git-worktrees.md](./git-worktrees.md#worktree-hooks)), and `.agent/after-start.sh` runs through `docker exec` in `src/compose/project-startup.ts`. Neither runs on the controller.
+- **Controller-side hooks come from the stack folder.** `before-start.sh`, `before-stop.sh` and the others are read from the admin-managed stack folder by `src/compose/hooks.ts`, not from the repository (see [Environment Passthrough](#keys-sandbox_start-refuses)).
+- **Remote Git is forced to safe settings.** `REMOTE_GIT_CONFIG_OVERRIDES` in `src/tools/register.ts` sets `core.hooksPath=/dev/null`, `core.fsmonitor=false`, an empty `core.alternateRefsCommand`, no submodule recursion, `push.gpgSign=false` and no automatic `gc` or maintenance. `gitHardeningEnvArgs` in `src/tools/pinned-git.ts` passes them as `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n`, together with `GIT_CONFIG_NOSYSTEM=1`. Such Git runs in an ephemeral `carapa/git-ssh` container, not on the host.
+
+#### What an operator should do
+
+- Do host work in a **clone outside every mount**, and take agent work in by fetching it over a `file://` URL (`git clone --no-local file:///srv/project/repo`, or `git fetch file:///srv/project/repo`) or from the shared remote. Never run `git`, an editor, a build or a prompt integration inside the shared directory itself. Git's own documentation says `upload-pack` tries to avoid dangerous configuration and hooks of the repository it serves, which makes cloning an untrusted repository supported, and it also suggests running it as another user for extra safety (`git-upload-pack(1)`, section SECURITY). Treat it as reduced risk, not none.
+- **Partial stopgap, Git only.** If you must run Git in a shared directory, force the settings through the environment. This is a blocklist: it covers only Git, only programs that inherit this environment, and only the two settings named. It also disables your own hooks there.
+
+  ```bash
+  export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=2 \
+    GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null \
+    GIT_CONFIG_KEY_1=core.fsmonitor GIT_CONFIG_VALUE_1=false
+  ```
+
+#### Worked example: Git
+
+Measured with git 2.47.3 in a throwaway repository whose `.git/config` sets `core.hooksPath` to a directory holding a `pre-commit` hook and `core.fsmonitor` to a program (both only write a marker file):
+
+| Command | Result |
+|---|---|
+| plain `git status` | the `core.fsmonitor` program ran |
+| plain `git commit` | the planted hook ran too |
+| same, with `core.hooksPath=/dev/null` in the global config | both still ran: repository config overrides global config |
+| same, with `core.hooksPath=/dev/null` and `core.fsmonitor=false` forced through `GIT_CONFIG_COUNT` environment variables | nothing ran |
+| `git clone --no-local file://<repo>` into a new directory | nothing ran; the files arrived |
+
+#### macOS Seatbelt runner
+
+The macOS runner (see [multi-host.md](./multi-host.md)) denies sandbox writes to part of the repository, listed in `repoWriteDenies` in `src/runner/os-sandbox.ts`: `.git/hooks`, `.git/config`, `.git/config.worktree`, `.git/modules`, `.gitmodules`, `.mcp.json`, `.claude/settings*.json`, `.claude/commands`, `.claude/agents`, `.vscode`, `.idea` and nested `.git` directories. It applies to the repository and extra mounts only. Container boxes have no such deny list. This narrows the problem and does not replace the rule: the group, IPC and agent-home directories stay writable, and so does everything in the repository that is not listed (build files, scripts, other tool configuration).

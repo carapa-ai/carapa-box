@@ -22,9 +22,9 @@ import { execInService } from "./compose/client.js";
 import { auditLog } from "./audit.js";
 import { logger } from "./logger.js";
 import { projectPublishedHostnames } from "./app-publications.js";
-import { INGRESS_CONTAINER } from "./ingress.js";
+import { INGRESS_CONTAINER, isValidIngressIdentifier } from "./ingress.js";
 // @ts-ignore -- shared with the standalone relay
-import { integrationRoute, readAccountRegistry } from "../egress-proxy/api-relay/provider-account-config.mjs";
+import { integrationRoute, readAccountRegistry, readMcpServiceRegistry } from "../egress-proxy/api-relay/provider-account-config.mjs";
 
 // ── Types ─────────────────────────────────────────────────────────────────
 
@@ -37,6 +37,8 @@ interface NetworkPolicy {
     host_ports?: string[];
     /** Raw `host_deny_ports` entries (base policy only; validated in collectDomainPolicy). */
     host_deny_ports?: string[];
+    /** Projects whose sandboxes may open every project's published hostnames (base policy only). */
+    all_published_hosts_projects?: unknown[];
 }
 
 export interface DomainPolicy {
@@ -53,12 +55,19 @@ export interface DomainPolicy {
     hostPorts: string[];
     /** Ports/ranges denied on host.docker.internal before hostPorts is allowed (Board, carapa-box). */
     hostDenyPorts: string[];
+    /** Projects whose sandboxes may open every project's published hostnames, not only their own. */
+    allPublishedHostsProjects?: string[];
 }
 
 export interface RelayPrivateHost {
     host: string;
     /** A single private IPv4/IPv6 address or CIDR the host must resolve into. */
     dst: string;
+    /**
+     * Omitted or true: every other source is denied the host and it leaves the base/stack ACLs.
+     * false: only the relay allow is emitted; other sources keep the access they have without the entry.
+     */
+    exclusive?: boolean;
 }
 
 export interface StackIPMapping {
@@ -197,31 +206,61 @@ async function getStackNetworkIPs(): Promise<StackIPMapping[]> {
     return [...resultMap.values()];
 }
 
+async function inspectNetworkContainers(network: string): Promise<Record<string, NetworkContainer> | null> {
+    const inspect = await execDocker(["network", "inspect", network, "--format", "{{json .Containers}}"]);
+    if (inspect.status !== 0) return null;
+    return JSON.parse(inspect.stdout.trim()) ?? {};
+}
+
+/**
+ * IPs of a project's own containers: their addresses on the project network and,
+ * for the same container IDs, on the shared agent_egress network (a container
+ * attached to both reaches squid through either). Proxies and ingress excluded.
+ */
+export function ownContainerIps(
+    projectContainers: Record<string, NetworkContainer>,
+    sharedContainers: Record<string, NetworkContainer>,
+): string[] {
+    const ips = Object.entries(projectContainers)
+        .filter(([, info]) => info.Name !== INGRESS_CONTAINER)
+        .flatMap(([id, info]) => nonProxyContainerIps(
+            sharedContainers[id] ? { project: info, shared: sharedContainers[id] } : { project: info }))
+        .map(({ ip }) => ip);
+    return [...new Set(ips)];
+}
+
 /**
  * Per running project: its published hostnames and the IPs of its own
- * containers on its project network (shared proxies and ingress excluded).
+ * containers (see ownContainerIps).
+ * Projects in `allHostsProjects` get every running project's published names.
  * A project whose state cannot be read gets no rule (fail closed).
  */
-async function getOwnHostAccess(): Promise<OwnHostAccess[]> {
+async function getOwnHostAccess(allHostsProjects: string[] = []): Promise<OwnHostAccess[]> {
     const result: OwnHostAccess[] = [];
+    const allNames = new Set<string>();
+    const shared = await inspectNetworkContainers("agent_egress").catch(err => {
+        logger.warn({ err }, "[NETWORK-POLICY] Shared agent_egress network unreadable; project networks only");
+        return null;
+    }) ?? {};
     for (const project of projectToStack.keys()) {
         try {
             const hostnames = await projectPublishedHostnames(project);
-            if (hostnames.length === 0) continue;
-            const inspect = await execDocker([
-                "network", "inspect", `agent_egress_${project}`, "--format", "{{json .Containers}}",
-            ]);
-            if (inspect.status !== 0) continue;
-            const containers: Record<string, NetworkContainer> = JSON.parse(inspect.stdout.trim()) ?? {};
-            const ips = nonProxyContainerIps(containers)
-                .filter(({ name }) => name !== INGRESS_CONTAINER)
-                .map(({ ip }) => ip);
+            for (const name of hostnames) allNames.add(name);
+            if (hostnames.length === 0 && !allHostsProjects.includes(project)) continue;
+            const containers = await inspectNetworkContainers(`agent_egress_${project}`);
+            if (!containers) continue;
+            const ips = ownContainerIps(containers, shared);
             if (ips.length > 0) result.push({ project, ips, hostnames });
         } catch (err) {
             logger.warn({ project, err }, "[NETWORK-POLICY] Skipping own-hostname access");
         }
     }
-    return result;
+    return withAllPublishedHosts(result, [...allNames].sort(), allHostsProjects);
+}
+
+/** Give the listed projects every published name; other projects keep only their own. */
+export function withAllPublishedHosts(access: OwnHostAccess[], allNames: string[], allHostsProjects: string[]): OwnHostAccess[] {
+    return access.map(entry => allHostsProjects.includes(entry.project) ? { ...entry, hostnames: allNames } : entry);
 }
 
 /**
@@ -258,6 +297,8 @@ function parseSimpleYaml(content: string): NetworkPolicy {
     if (ports.length > 0) result.host_ports = ports;
     const denyPorts = yamlStringList(doc, "host_deny_ports");
     if (denyPorts.length > 0) result.host_deny_ports = denyPorts;
+    const allHosts = yamlStringList(doc, "all_published_hosts_projects");
+    if (allHosts.length > 0) result.all_published_hosts_projects = allHosts;
     return result;
 }
 
@@ -328,7 +369,10 @@ function isPrivateDst(dst: string): boolean {
 /**
  * Keep valid `relay_private_hosts` entries: an exact hostname (no wildcard, no
  * leading dot, no IP literal) with a `dst` wholly inside the private ranges.
- * Invalid entries are skipped with a warning; nothing broader replaces them.
+ * `exclusive` is an optional boolean (default true); any other type makes the
+ * entry invalid. A host listed with `exclusive: true` anywhere is exclusive for
+ * all its entries. Invalid entries are skipped with a warning; nothing broader
+ * replaces them.
  */
 function validRelayPrivateHosts(entries: unknown[] | undefined): RelayPrivateHost[] {
     const valid: RelayPrivateHost[] = [];
@@ -337,13 +381,15 @@ function validRelayPrivateHosts(entries: unknown[] | undefined): RelayPrivateHos
         const host = typeof raw.host === "string" ? raw.host.trim().toLowerCase() : "";
         const dst = typeof raw.dst === "string" ? raw.dst.trim() : "";
         const lastLabel = host.slice(host.lastIndexOf(".") + 1);
-        if (!EXACT_HOSTNAME.test(host) || /^\d+$/.test(lastLabel) || !isPrivateDst(dst)) {
+        const exclusiveValid = raw.exclusive === undefined || typeof raw.exclusive === "boolean";
+        if (!exclusiveValid || !EXACT_HOSTNAME.test(host) || /^\d+$/.test(lastLabel) || !isPrivateDst(dst)) {
             logger.warn({ key: "relay_private_hosts", entry }, "[NETWORK-POLICY] Skipping invalid relay_private_hosts entry");
             continue;
         }
-        valid.push({ host, dst });
+        valid.push(raw.exclusive === false ? { host, dst, exclusive: false } : { host, dst });
     }
-    return valid;
+    const exclusiveHosts = new Set(valid.filter(e => e.exclusive !== false).map(e => e.host));
+    return valid.map(e => exclusiveHosts.has(e.host) ? { host: e.host, dst: e.dst } : e);
 }
 
 // ── Core functions ────────────────────────────────────────────────────────
@@ -368,7 +414,8 @@ export async function collectDomainPolicy(): Promise<DomainPolicy> {
     for (const d of basePolicy?.relay_domains ?? []) relayDomains.add(d);
     for (const d of relayDomains) baseDomains.delete(d);
     const relayPrivateHosts = validRelayPrivateHosts(basePolicy?.relay_private_hosts);
-    const privateHostNames = new Set(relayPrivateHosts.map(e => e.host));
+    // Only exclusive hosts leave the sandbox-reachable lists; a non-exclusive host keeps its access.
+    const privateHostNames = new Set(relayPrivateHosts.filter(e => e.exclusive !== false).map(e => e.host));
     for (const d of privateHostNames) baseDomains.delete(d);
 
     // Per-stack network policies
@@ -394,7 +441,7 @@ export async function collectDomainPolicy(): Promise<DomainPolicy> {
     // relay domain, and not a private host, which needs its dst written by hand.
     const coveredBy = (host: string, domain: string) => domain.startsWith(".")
         ? host === domain.slice(1) || host.endsWith(domain) : host === domain;
-    const integrationHosts = integrationAccountHosts().filter(host =>
+    const integrationHosts = [...new Set([...integrationAccountHosts(), ...mcpServiceHosts()])].sort().filter(host =>
         ![...baseDomains, ...relayDomains, ...privateHostNames].some(domain => coveredBy(host, domain)));
 
     return {
@@ -405,6 +452,11 @@ export async function collectDomainPolicy(): Promise<DomainPolicy> {
         perStack,
         hostPorts: validPortEntries("host_ports", basePolicy?.host_ports, DEFAULT_HOST_PORTS),
         hostDenyPorts: validPortEntries("host_deny_ports", basePolicy?.host_deny_ports, DEFAULT_HOST_DENY_PORTS),
+        allPublishedHostsProjects: (basePolicy?.all_published_hosts_projects ?? []).filter((entry): entry is string => {
+            const ok = typeof entry === "string" && isValidIngressIdentifier(entry);
+            if (!ok) logger.warn({ key: "all_published_hosts_projects", entry }, "[NETWORK-POLICY] Skipping invalid project name");
+            return ok;
+        }),
     };
 }
 
@@ -420,6 +472,19 @@ function integrationAccountHosts(): string[] {
         return [...new Set(hosts)].sort();
     } catch (err) {
         logger.warn({ err }, "[NETWORK-POLICY] Provider accounts unreadable; no integration hosts");
+        return [];
+    }
+}
+
+/** The hosts of the admin-managed MCP services: each service's URL and its authorization servers (none when unreadable). */
+function mcpServiceHosts(): string[] {
+    const directory = process.env.PROVIDER_ACCOUNTS_DIR;
+    if (!directory) return [];
+    try {
+        const services = Object.values(readMcpServiceRegistry(directory) as Record<string, { url: string; authHosts?: string[] }>);
+        return services.flatMap(service => [new URL(service.url).hostname, ...(service.authHosts ?? []).map(host => host.toLowerCase())]);
+    } catch (err) {
+        logger.warn({ err }, "[NETWORK-POLICY] MCP service registry unreadable; no MCP service hosts");
         return [];
     }
 }
@@ -527,10 +592,13 @@ export function generateSquidConf(policy: DomainPolicy, stackIPs: StackIPMapping
     if (hasRelayPrivate) {
         lines.push("# Relay-only private hosts — api-relay source, HTTPS, exact resolved dst; denied for everyone else");
         // All allows before all denies: one host may be listed with several dst values.
+        // A non-exclusive entry (exclusive: false) gets no deny line.
         if (relayAllowed) {
             policy.relayPrivateHosts.forEach((_, index) => lines.push(`http_access allow CONNECT SSL_ports relay_src relay_private_host_${index} relay_private_dst_${index}`));
         }
-        policy.relayPrivateHosts.forEach((_, index) => lines.push(`http_access deny relay_private_host_${index}`));
+        policy.relayPrivateHosts.forEach(({ exclusive }, index) => {
+            if (exclusive !== false) lines.push(`http_access deny relay_private_host_${index}`);
+        });
         lines.push("");
     }
     if (hasRelayDomains) {
@@ -764,7 +832,7 @@ async function runNetworkPolicyReload(): Promise<ReloadResult> {
         const [stackIPs, relayIPs, ownHosts] = await Promise.all([
             getStackNetworkIPs(),
             getRelayIPs(),
-            getOwnHostAccess(),
+            getOwnHostAccess(policy.allPublishedHostsProjects),
         ]);
         const conf = generateSquidConf(policy, stackIPs, relayIPs, ownHosts);
         const result = await applySquidConfig(conf);

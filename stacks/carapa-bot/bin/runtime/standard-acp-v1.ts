@@ -26,11 +26,44 @@ function toolName(update: Json): string {
   return string(update.title, record(update.rawInput).command, 'tool');
 }
 
+type Question = { question: string; options: string[]; multiSelect: boolean };
+
+/** The ACP tool call of a harness's own question tool, when `rawInput` has the shape `{questions: [{question, options: string[], is_multi_select?: boolean}]}`. */
+function questionsOf(update: Json): Question[] | undefined {
+  const questions = record(update.rawInput).questions;
+  if (!Array.isArray(questions) || !questions.length) return undefined;
+  const parsed: Question[] = [];
+  for (const value of questions) {
+    const { question, options, is_multi_select } = record(value);
+    if (typeof question !== 'string' || !question || !Array.isArray(options) || !options.every(option => typeof option === 'string')) return undefined;
+    parsed.push({ question, options: options as string[], multiSelect: is_multi_select === true });
+  }
+  return parsed;
+}
+
+const withoutSpace = (text: string): string => text.replace(/\s+/g, '');
+
+export interface StandardAcpOptions {
+  /** Matches the ACP title of the harness's turn-ending question tool. It is published as an `interaction`, not a tool call. */
+  questionTool?: RegExp;
+  /** The harness also sends a question as a form request (`elicitation/create`); true when the form is published as a question.
+   * The question tool call of that question is then not published again: the form is the one question. */
+  formQuestion?: (message: Json) => boolean;
+}
+
 export class StandardAcpRunV1Adapter {
   private readonly baseMessageId: string;
   private messageId: string;
   private segment = 1;
   private readonly tools = new Map<string, string>();
+  /** Question tool calls published as interactions; their tool_call frames are not tool events. */
+  private readonly questionIds = new Set<string>();
+  /** How the CLI prints the published questions as text, and the text it printed after them (held until the turn ends). */
+  private questionText = '';
+  private heldText = '';
+  /** The question tool call waits for the form request of its question; it is published when that is rejected or the turn ends. */
+  private pendingQuestion: CarapaRunEventV1 | undefined;
+  private form: 'none' | 'open' | 'answered' | 'rejected' = 'none';
   private messageText = '';
   private started = false;
   private terminal = false;
@@ -45,7 +78,7 @@ export class StandardAcpRunV1Adapter {
   /** Tokens in the model's context now, from `usage_update.used`. */
   private contextTokens: number | undefined;
 
-  constructor(private readonly writer: RunV1Writer, private readonly requestedModel: string, private readonly resumed: boolean, messageId = 'acp-message-1') {
+  constructor(private readonly writer: RunV1Writer, private readonly requestedModel: string, private readonly resumed: boolean, messageId = 'acp-message-1', private readonly options: StandardAcpOptions = {}) {
     this.baseMessageId = this.messageId = messageId;
   }
 
@@ -69,6 +102,72 @@ export class StandardAcpRunV1Adapter {
     this.messageId = `${this.baseMessageId}-${++this.segment}`;
   }
 
+  /** Text after a question is the CLI listing the questions again; drop it when it is only that, publish it unchanged otherwise. */
+  private flushHeldText(status: 'completed' | 'interrupted'): void {
+    const text = this.heldText;
+    this.heldText = '';
+    if (!text || withoutSpace(text) === withoutSpace(this.questionText)) return;
+    this.messageText = text;
+    this.writer.append({ type: 'message_delta', id: this.messageId, role: 'assistant', delta: text });
+    this.closeMessage(status);
+  }
+
+  private publishPendingQuestion(): void {
+    if (this.pendingQuestion) this.writer.append(this.pendingQuestion);
+    this.pendingQuestion = undefined;
+  }
+
+  /** The form request of a question: taken as the question, it replaces the tool call's interaction; otherwise the tool call asks. */
+  private consumeFormRequest(message: Json): void {
+    if (message.method !== 'elicitation/create' || message.id == null || !this.options.formQuestion) return;
+    if (this.options.formQuestion(message)) {
+      this.form = 'open';
+      this.pendingQuestion = undefined;
+    } else {
+      this.form = 'rejected';
+      this.publishPendingQuestion();
+    }
+  }
+
+  /** The Board answer reached the agent, which goes on with the turn: what it says now is not the list of the questions. */
+  questionAnswered(): void {
+    if (this.terminal || this.form !== 'open') return;
+    this.form = 'answered';
+    this.flushHeldText('completed');
+  }
+
+  /** Publish a question tool call as an interaction. Returns false when the call is not one. */
+  private consumeQuestionTool(update: Json, kind: string): boolean {
+    const id = string(update.toolCallId);
+    if (!id) return false;
+    if (this.questionIds.has(id)) return true;
+    const matches = (title: string) => Boolean(this.options.questionTool?.test(title));
+    // A resumed run replays the finished call without its input.
+    if (kind === 'tool_call_update') return !this.tools.has(id) && matches(string(update.title));
+    if (!matches(string(update.title))) return false;
+    const questions = questionsOf(update);
+    if (!questions) return false;
+    this.closeMessage('completed');
+    // A question after an answered form is a new one: it waits for its own form request, or is asked in chat.
+    if (this.form === 'answered') {
+      this.form = 'none';
+      this.questionText = '';
+    }
+    this.questionIds.add(id);
+    this.questionText += questions.map(({ question, options }) => `${question}\n${options.map((option, index) => `- [${index + 1}] ${option}`).join('\n')}\n`).join('\n');
+    const interaction: CarapaRunEventV1 = {
+      type: 'interaction', id, status: 'requested',
+      questions: questions.map(({ question, options, multiSelect }, index) => ({
+        id: `question-${index + 1}`, header: questions.length > 1 ? `Question ${index + 1}` : 'Question', question,
+        options: options.map(label => ({ label, description: '' })), allowOther: true,
+        ...(multiSelect ? { multiSelect } : {}),
+      })),
+    };
+    if (!this.options.formQuestion || this.form === 'rejected') this.writer.append(interaction);
+    else if (this.form === 'none') this.pendingQuestion = interaction;
+    return true;
+  }
+
   start(sessionId: string): void {
     if (this.started) return;
     this.started = true;
@@ -77,17 +176,24 @@ export class StandardAcpRunV1Adapter {
   }
 
   consume(message: Json): void {
-    if (this.terminal || message.method !== 'session/update') return;
+    if (this.terminal) return;
+    this.consumeFormRequest(message);
+    if (message.method !== 'session/update') return;
     const update = record(record(message.params).update);
     const kind = string(update.sessionUpdate);
     if (kind === 'agent_message_chunk') {
       const text = string(record(update.content).text);
       if (!text) return;
+      if ((this.questionIds.size || this.form === 'open') && this.form !== 'answered') {
+        this.heldText += text;
+        return;
+      }
       this.messageText += text;
       this.writer.append({ type: 'message_delta', id: this.messageId, role: 'assistant', delta: text });
       return;
     }
     if (kind === 'agent_thought_chunk') return;
+    if ((kind === 'tool_call' || kind === 'tool_call_update') && this.consumeQuestionTool(update, kind)) return;
     if (kind === 'tool_call') {
       const id = string(update.toolCallId) || `acp-tool-${this.tools.size + 1}`;
       const name = toolName(update);
@@ -184,6 +290,8 @@ export class StandardAcpRunV1Adapter {
   abandonAttempt(): void {
     if (this.terminal) return;
     this.closeMessage('interrupted');
+    this.publishPendingQuestion();
+    this.flushHeldText('interrupted');
     this.billStreamedUsage();
     this.failOpenTools();
     if (this.streamedUsage) {
@@ -203,6 +311,8 @@ export class StandardAcpRunV1Adapter {
   finish(exitCode: number, failure = ''): void {
     if (this.terminal) return;
     this.closeMessage(exitCode === 0 ? 'completed' : 'interrupted');
+    this.publishPendingQuestion();
+    this.flushHeldText(exitCode === 0 ? 'completed' : 'interrupted');
     this.billStreamedUsage();
     this.failOpenTools();
     if (failure || exitCode !== 0) this.status = 'failed';

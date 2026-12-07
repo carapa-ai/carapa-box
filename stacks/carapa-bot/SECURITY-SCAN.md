@@ -1,3 +1,34 @@
+# Public runtime scan — 2026-12-05
+
+Both runtimes rebuilt locally (`--no-cache`, then rebuilt again after restoring
+the `tar` pin) and scanned with Trivy 0.77.0, database updated at
+`2026-12-05T13:13:38Z`, without VEX or ignore-list suppression. Nothing was pushed.
+
+| Raw package/CVE findings | Debian `carapa-bot:0.1.0` | Alpine `carapa-bot:0.1.0-alpine` |
+| --- | ---: | ---: |
+| HIGH | 445 | 15 |
+| CRITICAL | 9 | 0 |
+| Distinct CVE IDs | 286 | 15 |
+| With a fixed version available | 15 | 15 |
+
+Image IDs: Debian
+`sha256:cd1619318c4776031b47997643f2520387e2acbd3ff7984415f02444647273ea`, Alpine
+`sha256:1df335598f06c9589dbf1fe39192732b532c4a8e5a0e9892ff7487cbf9fb2283`.
+Debian now ships Chromium 158.0.8127.107 and has no Chromium findings. The Alpine
+rebuild picked up fixed `libssl3`/`libcrypto3` 3.5.10-r2, `libfontenc` 1.1.10-r0
+and `mbedtls` 3.6.8-r0, which a cached upgrade layer had held back.
+
+All 15 fixable findings in each image are `tar` 7.5.21 inside npm 12.0.2, and
+stay deliberately:
+
+- `tar` 7.5.24 fixes only CVE-2026-140242 and adds CVE-2026-140241, -140248,
+  -140251 and -140252, which affect 7.5.22 until 8.0.0 (18 findings in total).
+- Forcing `tar` 8.1.3 through an npm override breaks npm: `npm pack` fails with
+  `source.once is not a function`, and tarball, directory and registry installs
+  fail.
+
+Revisit when npm ships a release that supports `tar` 8.
+
 # Public runtime scan — 2026-11-22
 
 ## Alpine runtime `carapa-bot:0.1.0-alpine`

@@ -1,7 +1,6 @@
 import { controlAppPublication } from '../app-publications.js';
 import { trackToolCall } from '../shutdown-drain.js';
 import { getConfigDir, getStateDir } from "../installation-paths.js";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import * as z from "zod";
 import path from "node:path";
@@ -17,12 +16,13 @@ import { pinSandboxMounts } from "../sandbox-mounts.js";
 import { toHostPath, startStack, stopStack, stopSandboxProcesses, getStackStatus, execInService, execArgvInService, getServiceLogs, getStackServices, listProjects, execDockerRun, execCompose } from "../compose/client.js";
 import { runHook, formatHookResult, findUnsafeHookEnvKeys } from "../compose/hooks.js";
 import { lockProjectStartup, recordProjectStartup, runProjectAfterStart } from "../compose/project-startup.js";
-import { parseCommandArgv, splitRestartRecoveryReceipt, validateCommand, resolveTrustedCommand, filterEnvPassthrough, validateMountPaths, validateComposeFileEnv, pinMountSource } from "../security.js";
+import { parseCommandArgv, splitRestartRecoveryReceipt, validateCommand, resolveTrustedCommand, filterEnvPassthrough, validateMountPaths, validateProjectMounts, PROJECT_MOUNTS_KEY, validateComposeFileEnv, pinMountSource, mountKeyScopes } from "../security.js";
 import { hasOpaPolicy } from "../policy.js";
 import { reloadNetworkPolicies, scheduleNetworkPolicyReload } from "../network-policy.js";
 import { auditLog } from "../audit.js";
 import { logger } from "../logger.js";
 import { issueConfigFor, parseGitRepository, validateParams, buildCurlCommand, parseCurlResponse, type IssueParams } from "../issues.js";
+import { CODE_HOST_ACTIONS, CODE_HOST_TIMEOUT_SECONDS, codeHostEnvFile, codeHostRequestAllowed, prepareCodeHostRequest, prepareGitlabProjectLookup, type CodeHostParams, type CodeHostRequest } from "../code-host.js";
 import { configuredProviderAccounts } from "../provider-accounts.js";
 import { loadManagedServices, buildService, restartService, requestHostBuild, getHostBuildStatus } from "../deploy.js";
 import { setRelayToken, deleteRelayToken } from "../relay-token-store.js";
@@ -37,6 +37,7 @@ import { resolveLogicalMount } from "../runs/ipc-store.js";
 import { registerHubTools } from "../hub/hub-tools.js";
 import { SLASH_COMMANDS_SCRIPT, parseSlashCommands } from "./slash-commands.js";
 import { prepareSandboxDirectory } from "../sandbox-directories.js";
+import { lastContainerExit } from '../compose/container-exits.js';
 import { readContainerInventory, containerServiceInfo, type ContainerStatus } from '../compose/inventory.js';
 
 
@@ -82,6 +83,11 @@ type WorktreeHookResult = {
     ok: boolean;
     output: string;
     data?: unknown;
+};
+export type AfterMergeHookResult = {
+    present: boolean;
+    ok: boolean;
+    output: string;
 };
 
 const WORKTREE_HOOK_RESULT_PREFIX = "CARAPA_HOOK_RESULT=";
@@ -317,6 +323,29 @@ export async function validateLocalRepoArg(localRepo: string): Promise<string | 
     return validateMountPaths({ LOCAL_REPO: localRepo });
 }
 
+/**
+ * The running sandbox's workspace mount when a caller-supplied localRepo is
+ * that workspace inside a Box-owned groups root (a project whose workspace is
+ * its group folder), else undefined. Such a path is not in the allowlist: it is
+ * accepted only as the folder the sandbox already mounts, and git then gets
+ * the same pinned volume subpath, never a bind of the path.
+ */
+export async function mountedGroupWorkspace(
+    localRepo: string,
+    running: () => Promise<{ path: string; type?: "bind" | "volume"; subpath?: string }>,
+): Promise<{ path: string; type: "volume"; subpath?: string } | undefined> {
+    let pinned: { volume: string; subpath: string };
+    try {
+        pinned = await pinMountSource(localRepo, { scopes: ["groups"] });
+    } catch {
+        return undefined;
+    }
+    const repo = await running();
+    return repo.type === "volume" && repo.path === pinned.volume && (repo.subpath ?? ".") === pinned.subpath
+        ? { path: repo.path, type: "volume", subpath: repo.subpath }
+        : undefined;
+}
+
 /** Branch-name rules from `git check-ref-format --branch`, plus no leading '+'. Returns a reason or null. */
 function validateHookBranchName(base: string): string | null {
     if (!base) return "base branch is empty";
@@ -404,6 +433,39 @@ export function strictWorktreeHooksEnabled(stackEnv: Record<string, string>): bo
     return /^(1|true|yes|on)$/i.test(stackEnv.WORKTREE_HOOKS_STRICT || "");
 }
 
+const DEFAULT_WORKTREE_HOOK_MERGE_CHECK_TIMEOUT_SECONDS = 900;
+const SCRATCH_TEARDOWN_MAX_TIMEOUT_SECONDS = 60;
+const WORKTREE_HOOK_MERGE_CHECK_OUTPUT_LIMIT = 2000;
+const HOOKCHECK_COMMIT_AUTHOR_NAME = "carapa-hookcheck";
+const HOOKCHECK_COMMIT_AUTHOR_EMAIL = "hookcheck@local";
+const HOOKCHECK_COMMIT_SUBJECT_PREFIX = "carapa-hookcheck: ";
+
+export function worktreeHookMergeCheckEnabled(stackEnv: Record<string, string>): boolean {
+    return (stackEnv.WORKTREE_HOOK_MERGE_CHECK || "").trim() !== "0";
+}
+
+export function worktreeHookMergeCheckTimeoutSeconds(stackEnv: Record<string, string>): number {
+    const raw = (stackEnv.WORKTREE_HOOK_MERGE_CHECK_TIMEOUT_SECONDS || "").trim();
+    if (!/^\d+$/.test(raw)) return DEFAULT_WORKTREE_HOOK_MERGE_CHECK_TIMEOUT_SECONDS;
+    const parsed = Number(raw);
+    return Number.isSafeInteger(parsed) && parsed > 0
+        ? parsed
+        : DEFAULT_WORKTREE_HOOK_MERGE_CHECK_TIMEOUT_SECONDS;
+}
+
+const AFTER_MERGE_HOOK_NAME = "after-merge.sh";
+const DEFAULT_AFTER_MERGE_HOOK_TIMEOUT_SECONDS = 300;
+const AFTER_MERGE_OUTPUT_LIMIT = 2000;
+
+export function afterMergeHookTimeoutSeconds(stackEnv: Record<string, string>): number {
+    const raw = (stackEnv.AFTER_MERGE_HOOK_TIMEOUT_SECONDS || "").trim();
+    if (!/^\d+$/.test(raw)) return DEFAULT_AFTER_MERGE_HOOK_TIMEOUT_SECONDS;
+    const parsed = Number(raw);
+    return Number.isSafeInteger(parsed) && parsed > 0
+        ? parsed
+        : DEFAULT_AFTER_MERGE_HOOK_TIMEOUT_SECONDS;
+}
+
 export function parseWorktreeHookData(output: string): unknown {
     const line = output
         .split(/\r?\n/)
@@ -461,6 +523,22 @@ function hookRepositories(data: unknown): Array<Record<string, unknown>> {
         ? repositories.filter((repository): repository is Record<string, unknown> =>
             !!repository && typeof repository === "object")
         : [];
+}
+
+function summarizeNestedMergeForLog(data: unknown): Record<string, unknown> | undefined {
+    if (!data || typeof data !== "object" || Array.isArray(data)) return undefined;
+    const record = data as Record<string, unknown>;
+    if (!Array.isArray(record.repositories)) return record;
+    return {
+        ...record,
+        repositories: record.repositories.map((repository) => {
+            if (!repository || typeof repository !== "object" || Array.isArray(repository)) {
+                return repository;
+            }
+            const { patch: _patch, ...summary } = repository as Record<string, unknown>;
+            return summary;
+        }),
+    };
 }
 
 export function scopeRepositoryCommand(command: string, repoPath: string | undefined, git: boolean): string {
@@ -522,10 +600,27 @@ export async function commitSandboxBranch(opts: {
         }
         // symbolic-ref also resolves the branch before its first commit.
         const headResult = await execGit(`${gitPrefix}symbolic-ref --quiet --short HEAD`);
-        if ((headResult.stdout || "").trim() !== branch) {
+        const current = (headResult.stdout || "").trim();
+        if (current !== branch) {
+            // Staged changes here belong to the current branch, or are what a checkout
+            // that failed half-way left behind: it rewrote the index to the target's
+            // tree but neither the files nor HEAD. Switching now carries the files over
+            // as local changes, and committing them records the other branch's tree
+            // on `branch`, reverting its work.
+            const staged = await execGit(`${gitPrefix}diff --cached --quiet`);
+            if (staged.code !== 0) {
+                return {
+                    error: `commit failed: refusing to switch from ${current || "a detached HEAD"} to ${branch}: the index holds staged changes `
+                        + `that are not on ${branch}, possibly left by a checkout that failed half-way. `
+                        + "Inspect the checkout and restore it before retrying.",
+                };
+            }
             const checkoutResult = await execGit(`${gitPrefix}checkout ${branch}`);
             if (checkoutResult.code !== 0) {
-                return { error: `commit failed: could not checkout ${branch}: ${checkoutResult.stderr || checkoutResult.stdout}` };
+                return {
+                    error: `commit failed: could not checkout ${branch}: ${checkoutResult.stderr || checkoutResult.stdout}`
+                        + "\nThe checkout may be left half-switched (index updated, files or HEAD not); inspect it before retrying.",
+                };
             }
         }
     }
@@ -544,11 +639,11 @@ export async function commitSandboxBranch(opts: {
     return { committed: true, message };
 }
 
-export type DefaultCheckoutMergeResult = {
-    merged: boolean;
-    pushed: false;
-    output: string;
-};
+export type DefaultCheckoutMergeResult =
+    | { merged: true; pushed: false; output: string; mergeCommit: string | null }
+    | { merged: false; pushed: false; output: string };
+
+const GIT_COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
 
 /**
  * Merge a task branch from the repository's primary checkout without ever
@@ -560,8 +655,10 @@ export async function mergeIntoCleanDefaultCheckout(opts: {
     branch: string;
     baseBranch: string;
     execGit: (cmd: string) => Promise<GitCommandResult>;
+    expectedBaseSha?: string;
+    expectedBranchSha?: string;
 }): Promise<DefaultCheckoutMergeResult> {
-    const { branch, baseBranch, execGit } = opts;
+    const { branch, baseBranch, execGit, expectedBaseSha, expectedBranchSha } = opts;
     const statusResult = await execGit("status --porcelain");
     if (statusResult.code !== 0) {
         const out = statusResult.stderr || statusResult.stdout;
@@ -590,10 +687,64 @@ export async function mergeIntoCleanDefaultCheckout(opts: {
         };
     }
 
+    if (expectedBaseSha || expectedBranchSha) {
+        const curBaseRes = await execGit("rev-parse HEAD");
+        const curBranchRes = await execGit(`rev-parse --verify ${shellQuote(`${branch}^{commit}`)}`);
+        const curBaseSha = (curBaseRes.stdout || "").trim();
+        const curBranchSha = (curBranchRes.stdout || "").trim();
+        if (curBaseRes.code !== 0 || curBranchRes.code !== 0) {
+            const detail = curBaseRes.code !== 0
+                ? (curBaseRes.stderr || curBaseRes.stdout || `exit ${curBaseRes.code}`).trim()
+                : (curBranchRes.stderr || curBranchRes.stdout || `exit ${curBranchRes.code}`).trim();
+            return {
+                merged: false,
+                pushed: false,
+                output: `[hook-check] could not revalidate checked revisions before merge: ${detail}`,
+            };
+        }
+        const moved: string[] = [];
+        if (expectedBaseSha && curBaseSha !== expectedBaseSha) {
+            moved.push(`${baseBranch} (${expectedBaseSha.slice(0, 7)} -> ${curBaseSha.slice(0, 7)})`);
+        }
+        if (expectedBranchSha && curBranchSha !== expectedBranchSha) {
+            moved.push(`${branch} (${expectedBranchSha.slice(0, 7)} -> ${curBranchSha.slice(0, 7)})`);
+        }
+        if (moved.length > 0) {
+            return {
+                merged: false,
+                pushed: false,
+                output: `[hook-check] ${moved.join(" and ")} changed before merge; refusing to merge an unchecked result`,
+            };
+        }
+    }
+
     const mergeMsg = `merge: ${branch}`;
     const mergeResult = await execGit(`merge --no-ff ${branch} -m "${mergeMsg.replace(/"/g, '\\"')}"`);
     if (mergeResult.code === 0) {
-        return { merged: true, pushed: false, output: "Merged" };
+        let mergeCommit: string | null = null;
+        try {
+            const headResult = await execGit("rev-parse HEAD");
+            const sha = (headResult.stdout || "").trim();
+            if (headResult.code === 0 && GIT_COMMIT_SHA_RE.test(sha)) {
+                mergeCommit = sha;
+            } else {
+                logger.warn(
+                    {
+                        branch,
+                        baseBranch,
+                        code: headResult.code,
+                        output: (headResult.stderr || headResult.stdout || "").trim().slice(0, 200),
+                    },
+                    "[sandbox_branch:merge] could not read merge commit SHA",
+                );
+            }
+        } catch (err) {
+            logger.warn(
+                { branch, baseBranch, error: String(err) },
+                "[sandbox_branch:merge] could not read merge commit SHA",
+            );
+        }
+        return { merged: true, pushed: false, output: "Merged", mergeCommit };
     }
 
     // The checkout was proven clean before the merge, so aborting only removes
@@ -630,6 +781,86 @@ async function reloadNginx(stackDir: string, projectName?: string): Promise<void
     }
 }
 
+function resolvePreviewTarget(
+    stackDir: string,
+    projectName: string,
+    branch: string,
+    mode: "add" | "remove",
+) {
+    const tmplPath = path.join(stackDir, "nginx-wt.conf.tmpl");
+    const tmplExists = fs.existsSync(tmplPath); // read on :ro mount is allowed
+    logger.info(
+        `[worktree-preview] ${mode} branch="${branch}" stackDir="${stackDir}" tmpl=${tmplExists ? "found" : "MISSING"}`,
+    );
+    if (!tmplExists) {
+        logger.warn(
+            `[worktree-preview] no nginx-wt.conf.tmpl at "${tmplPath}" — per-worktree preview disabled for this stack/path`,
+        );
+        return null;
+    }
+    // Defense-in-depth: branch is already slugified upstream, but never let an
+    // unexpected charset reach a conf filename / shell word.
+    if (!isSafePreviewSlug(branch)) {
+        logger.warn(`[worktree-preview] skipping — unsafe branch slug "${branch}"`);
+        return null;
+    }
+    if (!isSafePreviewSlug(projectName)) {
+        logger.warn(`[worktree-preview] skipping — unsafe project name "${projectName}"`);
+        return null;
+    }
+    const confName = previewConfName(projectName, branch);
+
+    // Run the conf write/scan inside nginx AS THE DIRECTORY'S OWNER UID, not
+    // root. The project nginx has `cap_drop: ALL` and does NOT re-add
+    // DAC_OVERRIDE, so container-root canNOT write the host-owned
+    // (uid <owner>, mode 0755) bind-mounted nginx-wt dir — only the owner uid
+    // can (owner `rwx`). carapa-box can `stat` the dir on its read-only mount
+    // (reads are allowed on :ro); the whole stack tree shares one owner, so we
+    // take the template's uid as the canonical owner. AppArmor already permits
+    // /etc/nginx/conf.d/** rw and /tmp/** rw for any uid; files created land
+    // mode 0644 so the nginx workers (uid 101) can read them.
+    let ownerUid = 0;
+    try {
+        ownerUid = fs.statSync(tmplPath).uid;
+    } catch {
+        /* fall back to 0; if that can't write, the log below makes it obvious */
+    }
+    // The snippet is a single argv element; kept free of single quotes, only
+    // interpolating slug-guarded / numeric / base64 values, so no escaping.
+    const execNginx = (snippet: string) =>
+        execCompose(stackDir, ["exec", "-T", "-u", String(ownerUid), "nginx", "sh", "-c", snippet], {
+            projectName,
+            allowFailure: true,
+        });
+
+    return { tmplPath, ownerUid, confName, execNginx };
+}
+
+type PreviewRemoveStatus = "removed" | "skipped" | "failed";
+
+async function removeWorktreePreview(
+    stackDir: string,
+    projectName: string,
+    branch: string,
+): Promise<PreviewRemoveStatus> {
+    const target = resolvePreviewTarget(stackDir, projectName, branch, "remove");
+    if (!target) return "skipped";
+    try {
+        const res = await target.execNginx(`rm -f /etc/nginx/conf.d/wt/${target.confName}`);
+        if (res.code !== 0) {
+            logger.warn(
+                `[worktree-preview] remove failed (best-effort): nginx exec exited ${res.code}: ${(res.stderr || res.stdout || "").trim().slice(0, 400)}`,
+            );
+            return "failed";
+        }
+        await reloadNginx(stackDir, projectName);
+        return "removed";
+    } catch (err) {
+        logger.warn(`[worktree-preview] remove failed (best-effort): ${err}`);
+        return "failed";
+    }
+}
+
 /**
  * Add/refresh (mode "add") or remove (mode "remove") the per-worktree nginx
  * server block. Returns the assigned port for "add" (undefined if the stack
@@ -663,61 +894,14 @@ async function syncWorktreePreview(opts: {
     liveKnown?: boolean;
 }): Promise<number | undefined> {
     const { stackDir, projectName, branch, mode, liveBranches, liveKnown } = opts;
-    const tmplPath = path.join(stackDir, "nginx-wt.conf.tmpl");
-    const tmplExists = fs.existsSync(tmplPath); // read on :ro mount is allowed
-    logger.info(
-        `[worktree-preview] ${mode} branch="${branch}" stackDir="${stackDir}" tmpl=${tmplExists ? "found" : "MISSING"}`,
-    );
-    if (!tmplExists) {
-        logger.warn(
-            `[worktree-preview] no nginx-wt.conf.tmpl at "${tmplPath}" — per-worktree preview disabled for this stack/path`,
-        );
-        return undefined;
-    }
-    // Defense-in-depth: branch is already slugified upstream, but never let an
-    // unexpected charset reach a conf filename / shell word.
-    if (!isSafePreviewSlug(branch)) {
-        logger.warn(`[worktree-preview] skipping — unsafe branch slug "${branch}"`);
-        return undefined;
-    }
-    if (!isSafePreviewSlug(projectName)) {
-        logger.warn(`[worktree-preview] skipping — unsafe project name "${projectName}"`);
-        return undefined;
-    }
-    const confName = previewConfName(projectName, branch);
-
-    // Run the conf write/scan inside nginx AS THE DIRECTORY'S OWNER UID, not
-    // root. The project nginx has `cap_drop: ALL` and does NOT re-add
-    // DAC_OVERRIDE, so container-root canNOT write the host-owned
-    // (uid <owner>, mode 0755) bind-mounted nginx-wt dir — only the owner uid
-    // can (owner `rwx`). carapa-box can `stat` the dir on its read-only mount
-    // (reads are allowed on :ro); the whole stack tree shares one owner, so we
-    // take the template's uid as the canonical owner. AppArmor already permits
-    // /etc/nginx/conf.d/** rw and /tmp/** rw for any uid; files created land
-    // mode 0644 so the nginx workers (uid 101) can read them.
-    let ownerUid = 0;
-    try {
-        ownerUid = fs.statSync(tmplPath).uid;
-    } catch {
-        /* fall back to 0; if that can't write, the log below makes it obvious */
-    }
-    // The snippet is a single argv element; kept free of single quotes, only
-    // interpolating slug-guarded / numeric / base64 values, so no escaping.
-    const execNginx = (snippet: string) =>
-        execCompose(stackDir, ["exec", "-T", "-u", String(ownerUid), "nginx", "sh", "-c", snippet], {
-            projectName,
-            allowFailure: true,
-        });
-
     if (mode === "remove") {
-        try {
-            await execNginx(`rm -f /etc/nginx/conf.d/wt/${confName}`);
-            await reloadNginx(stackDir, projectName);
-        } catch (err) {
-            logger.warn(`[worktree-preview] remove failed (best-effort): ${err}`);
-        }
+        await removeWorktreePreview(stackDir, projectName, branch);
         return undefined;
     }
+
+    const target = resolvePreviewTarget(stackDir, projectName, branch, "add");
+    if (!target) return undefined;
+    const { tmplPath, ownerUid, confName, execNginx } = target;
 
     try {
         // Render the template in carapa-box (RO read is fine): fill __BRANCH__
@@ -793,6 +977,18 @@ const WORKTREES_EXCLUDE_CMD =
     `{ [ -z "$(tail -c1 "$exclude" 2>/dev/null)" ] || echo >> "$exclude"; } && ` +
     `echo '.worktrees/' >> "$exclude"; }; }`;
 
+function worktreePreviewUrl(port: number): string {
+    return `http://nginx:${port}/`;
+}
+
+function withPreviewUrl(
+    env: Record<string, string> | undefined,
+    port: number | undefined,
+): Record<string, string> | undefined {
+    if (!port) return env;
+    return { ...(env || {}), WT_PREVIEW_URL: worktreePreviewUrl(port) };
+}
+
 /**
  * Write the per-worktree preview URL into `<worktree>/.preview-url` (the agent's
  * CWD at run time). This is the primary, parallel-safe transport: each worktree
@@ -812,9 +1008,10 @@ async function writeWorktreePreviewUrl(
     strict = false,
 ): Promise<void> {
     if (!port) return; // preview disabled / no port — nothing to advertise
+    const url = worktreePreviewUrl(port);
     try {
         const r = await execShell(
-            `[ ! -L ${shellQuote(`${worktreePath}/.preview-url`)} ] && printf 'http://nginx:%s/\\n' '${port}' > ${shellQuote(`${worktreePath}/.preview-url`)}`,
+            `[ ! -L ${shellQuote(`${worktreePath}/.preview-url`)} ] && printf '%s\\n' ${shellQuote(url)} > ${shellQuote(`${worktreePath}/.preview-url`)}`,
         );
         if (r.code !== 0) {
             if (strict) throw new Error(`Unable to write worktree preview URL: ${r.stderr || r.stdout || `exit ${r.code}`}`);
@@ -822,7 +1019,7 @@ async function writeWorktreePreviewUrl(
                 `[worktree-preview] could not write ${worktreePath}/.preview-url (exit ${r.code}): ${(r.stderr || r.stdout || "").trim()}`,
             );
         } else {
-            logger.info(`[worktree-preview] wrote ${worktreePath}/.preview-url -> http://nginx:${port}/`);
+            logger.info(`[worktree-preview] wrote ${worktreePath}/.preview-url -> ${url}`);
         }
     } catch (err) {
         if (strict) throw err;
@@ -879,6 +1076,45 @@ async function provisionWorktreeSymlinks(
 }
 
 /**
+ * Discover symlinks inside an existing task worktree whose targets point to the
+ * matching relative path in the main checkout (the exact shape created by
+ * `provisionWorktreeSymlinks`). Used by the pre-merge hook check to provision a
+ * scratch worktree like `add` when callers do not pass `symlinkFiles`.
+ */
+async function discoverWorktreeSymlinks(
+    execGit: (cmd: string) => Promise<{ stdout: string }>,
+    execShell: (cmd: string) => Promise<{ code: number; stdout: string; stderr: string }>,
+    worktreePath: string,
+): Promise<string[]> {
+    try {
+        const repoRoot = ((await execGit("rev-parse --show-toplevel")).stdout || "").trim();
+        if (!repoRoot) return [];
+        const wt = `${repoRoot}/${worktreePath}`;
+        const script = [
+            `[ -d ${shellQuote(wt)} ] || exit 0;`,
+            `root=${shellQuote(repoRoot)};`,
+            `cd ${shellQuote(wt)} && (`,
+            `find . \\( -type d -name .git -prune \\) -o \\( -type l -print \\) 2>/dev/null |`,
+            `while IFS= read -r p; do`,
+            `rel=\${p#./};`,
+            `[ -n "$rel" ] || continue;`,
+            `target=$(readlink "$p" 2>/dev/null) || continue;`,
+            `if [ "$target" = "$root/$rel" ]; then printf '%s\\n' "$rel"; fi;`,
+            `done`,
+            `)`,
+        ].join(" ");
+        const res = await execShell(script);
+        if (res.code !== 0) return [];
+        return (res.stdout || "")
+            .split(/\r?\n/)
+            .map((line) => line.replace(/\r$/, ""))
+            .filter(Boolean);
+    } catch {
+        return [];
+    }
+}
+
+/**
  * Derive a DB-safe slug from a branch name: lowercased, every run of characters
  * outside `[a-z0-9_]` collapsed to a single `_`, trimmed, capped at 40 chars.
  * Exposed to worktree hooks as `WT_SLUG` so a project can name per-worktree
@@ -897,11 +1133,39 @@ export function worktreeListText(r: { code: number; stdout: string; stderr: stri
  * sibling such as `.worktrees/task-10` does not count as `.worktrees/task-1`.
  */
 export function isRegisteredWorktree(porcelain: string, worktreePath: string): boolean {
-    return porcelain.split(/\r?\n/).some((line) => {
-        if (!line.startsWith("worktree ")) return false;
-        const registered = line.slice("worktree ".length).replace(/\/+$/, "");
-        return registered === worktreePath || registered.endsWith(`/${worktreePath}`);
-    });
+    return parseWorktreePorcelainEntry(porcelain, worktreePath) !== null;
+}
+
+type WorktreePorcelainEntry = {
+    path: string;
+    head?: string;
+    branch?: string;
+    detached: boolean;
+    locked: boolean;
+    prunable: boolean;
+};
+
+function parseWorktreePorcelainEntry(porcelain: string, worktreePath: string): WorktreePorcelainEntry | null {
+    const normalized = worktreePath.replace(/\/+$/, "");
+    const blocks = porcelain.trim().split(/\r?\n\r?\n+/);
+    for (const block of blocks) {
+        const lines = block.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+        const wtLine = lines.find((line) => line.startsWith("worktree "));
+        if (!wtLine) continue;
+        const registered = wtLine.slice("worktree ".length).replace(/\/+$/, "");
+        if (registered !== normalized && !registered.endsWith(`/${normalized}`)) continue;
+        const headLine = lines.find((line) => line.startsWith("HEAD "));
+        const branchLine = lines.find((line) => line.startsWith("branch "));
+        return {
+            path: registered,
+            head: headLine ? headLine.slice("HEAD ".length).trim() : undefined,
+            branch: branchLine ? branchLine.slice("branch ".length).trim() : undefined,
+            detached: lines.includes("detached"),
+            locked: lines.some((line) => line === "locked" || line.startsWith("locked ")),
+            prunable: lines.some((line) => line === "prunable" || line.startsWith("prunable ")),
+        };
+    }
+    return null;
 }
 
 /**
@@ -995,6 +1259,7 @@ export async function runWorktreeHook(
     hookName: string,
     provisionEnv?: Record<string, string>,
     strict = false,
+    timeoutSeconds?: number,
 ): Promise<WorktreeHookResult> {
     try {
         const topResult = await execGit("rev-parse --show-toplevel");
@@ -1008,17 +1273,28 @@ export async function runWorktreeHook(
         const wt = `${repoRoot}/${worktreePath}`;
         const hookEnv = { ...(provisionEnv || {}), WT_PATH: wt };
         const absentMarker = `__WT_HOOK_ABSENT_${hookName.replace(/[^A-Za-z0-9]/g, "_")}__`;
+        const boundedTimeout = timeoutSeconds !== undefined && Number.isSafeInteger(timeoutSeconds) && timeoutSeconds > 0
+            ? timeoutSeconds
+            : undefined;
+        const execHook = boundedTimeout
+            ? `timeout -k 5 ${boundedTimeout} sh .agent/${hookName}`
+            : `sh .agent/${hookName}`;
+        const startedAt = Date.now();
         const r = await execShell(
-            `cd ${wt} && if [ -f .agent/${hookName} ]; then sh .agent/${hookName}; else echo ${absentMarker}; fi`,
+            `cd ${shellQuote(wt)} && if [ -f .agent/${hookName} ]; then ${execHook}; else echo ${absentMarker}; fi`,
             hookEnv,
         );
+        const elapsedMs = Date.now() - startedAt;
         const out = `${r.stdout || ""}\n${r.stderr || ""}`.trim();
         if (out.includes(absentMarker)) {
             logger.info(`[${hookName}] no .agent/${hookName} in ${worktreePath} — skipped`);
             return { present: false, ok: true, output: "" };
         }
         if (r.code !== 0) {
-            const message = `${worktreePath}/.agent/${hookName} FAILED (exit ${r.code}):\n${out.slice(-2000)}`;
+            const timedOut = boundedTimeout !== undefined
+                && (r.code === 124 || (r.code === 137 && elapsedMs >= boundedTimeout * 1000));
+            const reason = timedOut ? `timed out after ${boundedTimeout} s` : `exit ${r.code}`;
+            const message = `${worktreePath}/.agent/${hookName} FAILED (${reason}):\n${out.slice(-2000)}`;
             if (strict) throw new Error(message);
             logger.warn(`[${hookName}] ${message}`);
             return { present: true, ok: false, output: out, data: parseWorktreeHookData(out) };
@@ -1030,6 +1306,99 @@ export async function runWorktreeHook(
         logger.warn(`[${hookName}] failed (best-effort): ${err}`);
         return { present: false, ok: false, output: String(err) };
     }
+}
+
+/**
+ * Roll back a newly created worktree after a strict setup hook failure:
+ * best-effort teardown (WT_ACTION=remove) -> remove preview conf ->
+ * remove worktree (with admin-dir fallback) -> delete branch if this call
+ * created it. Returns a single-line summary of what was removed or failed.
+ */
+async function cleanupFailedNewWorktree(opts: {
+    execGit: (cmd: string) => Promise<{ code: number; stdout: string; stderr: string }>;
+    execShell: (cmd: string, env?: Record<string, string>) => Promise<{ code: number; stdout: string; stderr: string }>;
+    worktreePath: string;
+    branch: string;
+    provisionEnv?: Record<string, string>;
+    createdBranch: boolean;
+    hadPreview: boolean;
+    removePreview: () => Promise<PreviewRemoveStatus>;
+}): Promise<string> {
+    const { execGit, execShell, worktreePath, branch, provisionEnv, createdBranch, hadPreview, removePreview } = opts;
+    const removed: string[] = [];
+    const failed: string[] = [];
+    const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
+
+    await runWorktreeTeardown(
+        execGit,
+        execShell,
+        worktreePath,
+        { ...provisionEnv, WT_ACTION: "remove" },
+        false,
+    );
+
+    try {
+        const previewStatus = await removePreview();
+        if (previewStatus === "removed" && hadPreview) {
+            removed.push("preview conf");
+        } else if (previewStatus === "failed" && hadPreview) {
+            failed.push("preview conf");
+        }
+    } catch (err) {
+        logger.warn(`[sandbox_worktree:add] preview cleanup failed after setup error: ${err}`);
+        if (hadPreview) failed.push(`preview conf (${oneLine(String(err))})`);
+    }
+
+    try {
+        const removeRes = await execGit(`worktree remove ${shellQuote(worktreePath)} --force`);
+        if (removeRes.code === 0) {
+            removed.push(`worktree ${worktreePath}`);
+        } else {
+            const rmRes = await execShell(`rm -rf ${shellQuote(worktreePath)}`);
+            const admin = await findWorktreeAdminDir(execShell, worktreePath, branch);
+            const adminRes = admin ? await execShell(`rm -rf ${shellQuote(admin)}`) : { code: 0, stdout: "", stderr: "" };
+            const dirStillExists = (await execShell(`test -e ${shellQuote(worktreePath)}`)).code === 0;
+            const adminStillExists = admin ? (await execShell(`test -e ${shellQuote(admin)}`)).code === 0 : false;
+            if (rmRes.code === 0 && adminRes.code === 0 && !dirStillExists && !adminStillExists) {
+                removed.push(`worktree ${worktreePath}`);
+            } else {
+                const reason = oneLine(
+                    (rmRes.code !== 0 ? (rmRes.stderr || rmRes.stdout) : "")
+                    || (adminRes.code !== 0 ? (adminRes.stderr || adminRes.stdout) : "")
+                    || removeRes.stderr
+                    || removeRes.stdout
+                    || `exit ${removeRes.code}`,
+                );
+                logger.warn(`[sandbox_worktree:add] worktree cleanup failed after setup error: ${reason}`);
+                failed.push(`worktree ${worktreePath} (${reason})`);
+            }
+        }
+    } catch (err) {
+        logger.warn(`[sandbox_worktree:add] worktree cleanup failed after setup error: ${err}`);
+        failed.push(`worktree ${worktreePath} (${oneLine(String(err))})`);
+    }
+
+    if (createdBranch) {
+        try {
+            const delRes = await execGit(`branch -D ${shellQuote(branch)}`);
+            if (delRes.code === 0) {
+                removed.push(`branch ${branch}`);
+            } else {
+                const reason = oneLine(delRes.stderr || delRes.stdout || `exit ${delRes.code}`);
+                logger.warn(`[sandbox_worktree:add] branch cleanup failed after setup error: ${reason}`);
+                failed.push(`branch ${branch} (${reason})`);
+            }
+        } catch (err) {
+            logger.warn(`[sandbox_worktree:add] branch cleanup failed after setup error: ${err}`);
+            failed.push(`branch ${branch} (${oneLine(String(err))})`);
+        }
+    }
+
+    const parts: string[] = [];
+    if (removed.length > 0) parts.push(`removed ${removed.join(", ")}`);
+    if (!createdBranch) parts.push(`kept existing branch ${branch}`);
+    if (failed.length > 0) parts.push(`could not remove ${failed.join(", ")}`);
+    return `Cleanup after failed setup: ${parts.join("; ")}.`;
 }
 
 async function runWorktreeSetup(
@@ -1058,13 +1427,28 @@ async function runWorktreeSetup(
  * with the provisioning creds rather than reading them from `MAIN/.env`.
  * Best-effort by default; strict stacks make a failing teardown block removal.
  */
-async function runWorktreeTeardown(
+export async function runWorktreeTeardown(
     execGit: (cmd: string) => Promise<{ stdout: string }>,
     execShell: (cmd: string, env?: Record<string, string>) => Promise<{ code: number; stdout: string; stderr: string }>,
     worktreePath: string,
     provisionEnv?: Record<string, string>,
     strict = false,
+    timeoutSeconds?: number,
 ): Promise<WorktreeHookResult> {
+    // A directory removed earlier (e.g. by merge cleanup) has nothing to tear down;
+    // `cd` into it would fail the hook and, on strict stacks, block the removal.
+    try {
+        const repoRoot = ((await execGit("rev-parse --show-toplevel")).stdout || "").trim();
+        if (repoRoot) {
+            const probe = await execShell(`[ -d ${shellQuote(`${repoRoot}/${worktreePath}`)} ]`);
+            if (probe.code !== 0) {
+                logger.info("[worktree-teardown.sh] worktree dir already absent — skipped");
+                return { present: false, ok: true, output: "" };
+            }
+        }
+    } catch {
+        // Fall through: runWorktreeHook applies the strict/best-effort handling.
+    }
     return runWorktreeHook(
         execGit,
         execShell,
@@ -1072,7 +1456,358 @@ async function runWorktreeTeardown(
         "worktree-teardown.sh",
         provisionEnv,
         strict,
+        timeoutSeconds,
     );
+}
+
+async function isOwnedHookcheckCommit(
+    execGit: (cmd: string) => Promise<{ code: number; stdout: string; stderr: string }>,
+    commitSha: string | undefined,
+    treePrefix: string,
+): Promise<boolean> {
+    if (!commitSha || !GIT_HEX_OID.test(commitSha)) return false;
+    const res = await execGit(`show -s --format=%T%n%s ${shellQuote(commitSha)}`);
+    if (res.code !== 0) return false;
+    const [treeOid, subject] = (res.stdout || "").split(/\r?\n/);
+    return Boolean(
+        treeOid
+        && treeOid.toLowerCase().startsWith(treePrefix.toLowerCase())
+        && subject === `${HOOKCHECK_COMMIT_SUBJECT_PREFIX}${treeOid}`,
+    );
+}
+
+type MergeHookCheckResult =
+    | { ran: false }
+    | { ran: true; ok: true }
+    | { ran: true; ok: false; message: string };
+
+const GIT_HEX_OID = /^[0-9a-f]{40,64}$/i;
+
+/**
+ * Verify `.agent/worktree-setup.sh` on a fresh detached scratch worktree of the
+ * preflight merge tree before merging a branch that modifies `.agent/worktree-*`.
+ * Always cleans up teardown (best-effort), preview conf, scratch worktree and
+ * admin metadata on pass, fail, or timeout.
+ */
+async function runMergeWorktreeHookCheck(opts: {
+    execGit: (cmd: string) => Promise<{ code: number; stdout: string; stderr: string }>;
+    execShell: (cmd: string, env?: Record<string, string>) => Promise<{ code: number; stdout: string; stderr: string }>;
+    stackPath: string;
+    stackEnv: Record<string, string>;
+    projectName: string;
+    baseBranch: string;
+    branch: string;
+    baseSha: string;
+    branchSha: string;
+    mergeTreeId: string;
+    taskWorktreePath: string;
+}): Promise<MergeHookCheckResult> {
+    const {
+        execGit,
+        execShell,
+        stackPath,
+        stackEnv,
+        projectName,
+        baseBranch,
+        branch,
+        baseSha,
+        branchSha,
+        mergeTreeId,
+        taskWorktreePath,
+    } = opts;
+
+    const baseRef = GIT_HEX_OID.test(baseSha) ? baseSha : baseBranch;
+    const branchRef = GIT_HEX_OID.test(branchSha) ? branchSha : branch;
+
+    const mbRes = await execGit(`merge-base ${shellQuote(baseRef)} ${shellQuote(branchRef)}`);
+    const mergeBase = (mbRes.stdout || "").trim();
+    if (mbRes.code !== 0 || !GIT_HEX_OID.test(mergeBase)) {
+        return {
+            ran: true,
+            ok: false,
+            message: `[hook-check] could not compute merge-base for ${baseBranch} and ${branch}: ${(mbRes.stderr || mbRes.stdout || `exit ${mbRes.code}`).trim()}`,
+        };
+    }
+
+    const diffRes = await execGit(`-c core.quotePath=false diff --name-only --no-renames ${shellQuote(`${mergeBase}..${branchRef}`)}`);
+    if (diffRes.code !== 0) {
+        return {
+            ran: true,
+            ok: false,
+            message: `[hook-check] could not inspect changed paths for ${branch}: ${(diffRes.stderr || diffRes.stdout || `exit ${diffRes.code}`).trim()}`,
+        };
+    }
+    const changedPaths = (diffRes.stdout || "")
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+    if (!changedPaths.some((p) => p.startsWith(".agent/worktree-"))) {
+        return { ran: false };
+    }
+
+    if (!GIT_HEX_OID.test(mergeTreeId)) {
+        return {
+            ran: true,
+            ok: false,
+            message: `[hook-check] invalid merge tree id "${mergeTreeId}"`,
+        };
+    }
+
+    const setupObj = await execGit(`cat-file -t ${shellQuote(`${mergeTreeId}:.agent/worktree-setup.sh`)}`);
+    if (setupObj.code !== 0 || (setupObj.stdout || "").trim() !== "blob") {
+        return { ran: false };
+    }
+
+    const treePrefix = mergeTreeId.slice(0, 7).toLowerCase();
+    const scratchName = `hookcheck-${treePrefix}`;
+    const scratchPath = `.worktrees/${scratchName}`;
+    const timeoutSeconds = worktreeHookMergeCheckTimeoutSeconds(stackEnv);
+    const teardownTimeoutSeconds = Math.min(timeoutSeconds, SCRATCH_TEARDOWN_MAX_TIMEOUT_SECONDS);
+    const baseScratchProvisionEnv = buildProvisionEnv(stackEnv, scratchName);
+
+    const topRes = await execGit("rev-parse --show-toplevel");
+    const repoRoot = (topRes.stdout || "").trim();
+    if (topRes.code !== 0 || !repoRoot) {
+        return {
+            ran: true,
+            ok: false,
+            message: `[hook-check] could not resolve repository root: ${(topRes.stderr || topRes.stdout || `exit ${topRes.code}`).trim()}`,
+        };
+    }
+
+    if (taskWorktreePath.replace(/\/+$/, "") === scratchPath) {
+        return {
+            ran: true,
+            ok: false,
+            message: `[hook-check] scratch path ${scratchPath} collides with the task worktree; refusing to overwrite`,
+        };
+    }
+
+    const scratchLockKey = `hookcheck:${projectName}:${repoRoot}:${scratchName}`;
+    return withBranchMutationLock(scratchLockKey, async () => {
+        await execShell(WORKTREES_EXCLUDE_CMD);
+
+        // Clear any leftover scratch worktree owned by an earlier interrupted check,
+        // while refusing to touch task or other non-scratch worktrees/paths.
+        const leftoverDir = await execShell(`test -e ${shellQuote(scratchPath)} || test -L ${shellQuote(scratchPath)}`);
+        const leftoverAdmin = await findWorktreeAdminDir(execShell, scratchPath, scratchName);
+        if (leftoverDir.code === 0 || leftoverAdmin) {
+            const listRes = await execGit("worktree list --porcelain");
+            if (listRes.code !== 0) {
+                return {
+                    ran: true,
+                    ok: false,
+                    message: `[hook-check] could not inspect existing worktrees before clearing ${scratchPath}: ${(listRes.stderr || listRes.stdout || `exit ${listRes.code}`).trim()}`,
+                };
+            }
+            const entry = parseWorktreePorcelainEntry(listRes.stdout || "", scratchPath);
+            let ownedLeftover = false;
+            if (entry) {
+                if (!entry.branch && entry.detached && !entry.locked) {
+                    ownedLeftover = await isOwnedHookcheckCommit(execGit, entry.head, treePrefix);
+                }
+            } else if (leftoverAdmin) {
+                const headRes = await execShell(`cat ${shellQuote(`${leftoverAdmin}/HEAD`)} 2>/dev/null`);
+                const rawHead = (headRes.stdout || "").trim();
+                if (headRes.code === 0 && !rawHead.startsWith("ref:")) {
+                    ownedLeftover = await isOwnedHookcheckCommit(execGit, rawHead, treePrefix);
+                }
+            }
+            if (!ownedLeftover) {
+                const detail = entry?.branch
+                    ? `checked out on branch ${entry.branch}`
+                    : entry?.locked
+                        ? "locked worktree"
+                        : "not owned by hook-check";
+                return {
+                    ran: true,
+                    ok: false,
+                    message: `[hook-check] refusing to remove existing non-scratch path ${scratchPath} (${detail})`,
+                };
+            }
+            logger.info(`[sandbox_branch:merge] [hook-check] removing leftover scratch worktree ${scratchPath}`);
+            const rmLeftover = await execGit(`worktree remove ${shellQuote(scratchPath)} --force`);
+            if (rmLeftover.code !== 0) {
+                await execShell(`rm -rf ${shellQuote(scratchPath)}`);
+            }
+            await removeWorktreeAdminDir(execShell, scratchPath, scratchName);
+            await removeWorktreePreview(stackPath, projectName, scratchName);
+        }
+
+        let attemptedWorktreeAdd = false;
+        let scratchCreated = false;
+        let scratchProvisionEnv: Record<string, string> = baseScratchProvisionEnv;
+
+        try {
+            const commitParents = [baseSha, branchSha]
+                .filter((sha) => GIT_HEX_OID.test(sha))
+                .map((sha) => `-p ${shellQuote(sha)}`)
+                .join(" ");
+            const commitRes = await execGit(
+                `-c user.name=${shellQuote(HOOKCHECK_COMMIT_AUTHOR_NAME)} -c user.email=${shellQuote(HOOKCHECK_COMMIT_AUTHOR_EMAIL)} -c commit.gpgsign=false commit-tree ${shellQuote(mergeTreeId)}${commitParents ? ` ${commitParents}` : ""} -m ${shellQuote(`${HOOKCHECK_COMMIT_SUBJECT_PREFIX}${mergeTreeId}`)}`,
+            );
+            const scratchCommit = (commitRes.stdout || "").trim();
+            if (commitRes.code !== 0 || !GIT_HEX_OID.test(scratchCommit)) {
+                return {
+                    ran: true,
+                    ok: false,
+                    message: `[hook-check] could not create scratch commit for ${mergeTreeId}: ${(commitRes.stderr || commitRes.stdout || `exit ${commitRes.code}`).trim()}`,
+                };
+            }
+
+            attemptedWorktreeAdd = true;
+            const addRes = await execGit(`worktree add --detach ${shellQuote(scratchPath)} ${shellQuote(scratchCommit)}`);
+            if (addRes.code !== 0) {
+                return {
+                    ran: true,
+                    ok: false,
+                    message: `[hook-check] could not create scratch worktree ${scratchPath}: ${(addRes.stderr || addRes.stdout || `exit ${addRes.code}`).trim()}`,
+                };
+            }
+            scratchCreated = true;
+
+            const symlinks = await discoverWorktreeSymlinks(execGit, execShell, taskWorktreePath);
+            await provisionWorktreeSymlinks(execGit, execShell, scratchPath, symlinks);
+
+            const scratchPort = await syncWorktreePreview({
+                stackDir: stackPath,
+                projectName,
+                branch: scratchName,
+                mode: "add",
+                liveKnown: false,
+            });
+            await writeWorktreePreviewUrl(execShell, scratchPath, scratchPort);
+            scratchProvisionEnv = withPreviewUrl(baseScratchProvisionEnv, scratchPort) || baseScratchProvisionEnv;
+
+            const wtAbs = `${repoRoot}/${scratchPath}`;
+            const setupEnv: Record<string, string> = {
+                ...scratchProvisionEnv,
+                WT_ACTION: "add",
+                WT_PATH: wtAbs,
+            };
+            const setupCmd = [
+                `cd ${shellQuote(wtAbs)} && {`,
+                `[ -f .agent/worktree-setup.sh ] && [ -r .agent/worktree-setup.sh ] || { echo ".agent/worktree-setup.sh is not a readable file" >&2; exit 1; };`,
+                `exec timeout -k 5 ${timeoutSeconds} sh .agent/worktree-setup.sh;`,
+                `}`,
+            ].join(" ");
+            const startedAt = Date.now();
+            const r = await execShell(setupCmd, setupEnv);
+            const elapsedMs = Date.now() - startedAt;
+            const out = `${r.stdout || ""}\n${r.stderr || ""}`.trim();
+            if (r.code !== 0) {
+                const timedOut = r.code === 124 || (r.code === 137 && elapsedMs >= timeoutSeconds * 1000);
+                const reason = timedOut ? `timed out after ${timeoutSeconds} s` : `exit ${r.code}`;
+                const tail = out.slice(-WORKTREE_HOOK_MERGE_CHECK_OUTPUT_LIMIT);
+                const message = `[hook-check] .agent/worktree-setup.sh failed on a fresh worktree of the merge result (${reason}):${tail ? `\n${tail}` : ""}`;
+                logger.warn(`[sandbox_branch:merge] ${message}`);
+                return { ran: true, ok: false, message };
+            }
+
+            logger.info(`[sandbox_branch:merge] [hook-check] .agent/worktree-setup.sh passed on ${scratchPath}`);
+            return { ran: true, ok: true };
+        } finally {
+            if (scratchCreated) {
+                try {
+                    await runWorktreeTeardown(
+                        execGit,
+                        execShell,
+                        scratchPath,
+                        { ...scratchProvisionEnv, WT_ACTION: "remove" },
+                        false,
+                        teardownTimeoutSeconds,
+                    );
+                } catch (err) {
+                    logger.warn(`[sandbox_branch:merge] [hook-check] scratch teardown failed (best-effort): ${err}`);
+                }
+            }
+            if (attemptedWorktreeAdd) {
+                try {
+                    await removeWorktreePreview(stackPath, projectName, scratchName);
+                } catch (err) {
+                    logger.warn(`[sandbox_branch:merge] [hook-check] scratch preview removal failed (best-effort): ${err}`);
+                }
+                try {
+                    const removeRes = await execGit(`worktree remove ${shellQuote(scratchPath)} --force`);
+                    if (removeRes.code !== 0) {
+                        await execShell(`rm -rf ${shellQuote(scratchPath)}`);
+                    }
+                    await removeWorktreeAdminDir(execShell, scratchPath, scratchName);
+                } catch (err) {
+                    logger.warn(`[sandbox_branch:merge] [hook-check] scratch worktree removal failed (best-effort): ${err}`);
+                }
+            }
+        }
+    });
+}
+
+/**
+ * Run the repo-supplied `.agent/after-merge.sh` hook in the default checkout's
+ * repository root once a merge has landed on the base branch. Bounded inside
+ * the container with `timeout -k 5 <timeoutSeconds>`. Always best-effort:
+ * non-zero exit, timeout, unreadable file, or exec failure is logged at warn
+ * level and returned with `ok: false` without throwing. `WT_PATH` is never set.
+ */
+export async function runAfterMergeHook(
+    execGit: (cmd: string) => Promise<{ stdout: string }>,
+    execShell: (cmd: string, env?: Record<string, string>) => Promise<{ code: number; stdout: string; stderr: string }>,
+    env?: Record<string, string>,
+    timeoutSeconds = DEFAULT_AFTER_MERGE_HOOK_TIMEOUT_SECONDS,
+): Promise<AfterMergeHookResult> {
+    const boundedTimeout = Number.isSafeInteger(timeoutSeconds) && timeoutSeconds > 0
+        ? timeoutSeconds
+        : DEFAULT_AFTER_MERGE_HOOK_TIMEOUT_SECONDS;
+    try {
+        const topResult = await execGit("rev-parse --show-toplevel");
+        const repoRoot = (topResult.stdout || "").trim();
+        if (!repoRoot) {
+            const output = "could not resolve repo root";
+            logger.warn(`[${AFTER_MERGE_HOOK_NAME}] ${output} — skipping`);
+            return { present: false, ok: false, output };
+        }
+        const { WT_PATH: _wtPath, ...hookEnv } = env || {};
+        const absentMarker = `__WT_HOOK_ABSENT_${AFTER_MERGE_HOOK_NAME.replace(/[^A-Za-z0-9]/g, "_")}__`;
+        const cmd = [
+            `cd ${shellQuote(repoRoot)} && {`,
+            `if [ ! -e .agent/${AFTER_MERGE_HOOK_NAME} ] && [ ! -L .agent/${AFTER_MERGE_HOOK_NAME} ]; then echo ${absentMarker}; exit 0; fi;`,
+            `[ -f .agent/${AFTER_MERGE_HOOK_NAME} ] && [ -r .agent/${AFTER_MERGE_HOOK_NAME} ] || { echo ".agent/${AFTER_MERGE_HOOK_NAME} is not a readable file" >&2; exit 1; };`,
+            `exec timeout -k 5 ${boundedTimeout} sh .agent/${AFTER_MERGE_HOOK_NAME};`,
+            `}`,
+        ].join(" ");
+        const startedAt = Date.now();
+        const r = await execShell(cmd, hookEnv);
+        const elapsedMs = Date.now() - startedAt;
+        if (r.code === 0 && (r.stdout || "").trim() === absentMarker) {
+            logger.info(`[${AFTER_MERGE_HOOK_NAME}] no .agent/${AFTER_MERGE_HOOK_NAME} in default checkout — skipped`);
+            return { present: false, ok: true, output: "" };
+        }
+        const out = `${r.stdout || ""}\n${r.stderr || ""}`.trim();
+        if (r.code !== 0) {
+            const timedOut = r.code === 124 || (r.code === 137 && elapsedMs >= boundedTimeout * 1000);
+            const timeoutNotice = `.agent/${AFTER_MERGE_HOOK_NAME} timed out after ${boundedTimeout}s`;
+            let output: string;
+            if (timedOut) {
+                if (out) {
+                    const tailBudget = Math.max(0, AFTER_MERGE_OUTPUT_LIMIT - timeoutNotice.length - 1);
+                    output = tailBudget > 0 ? `${timeoutNotice}\n${out.slice(-tailBudget)}` : timeoutNotice;
+                } else {
+                    output = timeoutNotice;
+                }
+            } else {
+                output = out.slice(-AFTER_MERGE_OUTPUT_LIMIT);
+            }
+            const reason = timedOut ? `timed out after ${boundedTimeout}s` : `FAILED (exit ${r.code})`;
+            logger.warn(`[${AFTER_MERGE_HOOK_NAME}] .agent/${AFTER_MERGE_HOOK_NAME} ${reason}${output ? `:\n${output}` : ""}`);
+            return { present: true, ok: false, output };
+        }
+        const output = out.slice(-AFTER_MERGE_OUTPUT_LIMIT);
+        logger.info(`[${AFTER_MERGE_HOOK_NAME}] ran .agent/${AFTER_MERGE_HOOK_NAME} ok`);
+        return { present: true, ok: true, output };
+    } catch (err) {
+        const output = String(err).slice(-AFTER_MERGE_OUTPUT_LIMIT);
+        logger.warn(`[${AFTER_MERGE_HOOK_NAME}] failed: ${output}`);
+        return { present: false, ok: false, output };
+    }
 }
 
 // --- REST TOOL REGISTRY ---
@@ -1190,7 +1925,11 @@ async function computePs(instance?: string): Promise<string> {
             const projectContainers = byProject.get(p.name) ?? [];
             const services = projectContainers
                 .filter(container => container.Config.Labels?.['com.docker.compose.oneoff']?.toLowerCase() !== 'true')
-                .map(containerServiceInfo);
+                .map(container => {
+                    const info = containerServiceInfo(container);
+                    const lastExit = lastContainerExit(p.name, info.service);
+                    return lastExit ? { ...info, lastExit } : info;
+                });
             // Independent of ps — read straight from the RO stack dir.
             const worktrees = listWorktreePreviews(p.localStackPath, p.name);
             const stack = path.basename(p.localStackPath);
@@ -1509,7 +2248,7 @@ export async function resolveHostRepo(
     return { path: fallback };
 }
 
-type ContainerMount = { Type: string; Source: string; Destination: string; Name?: string; Subpath?: string };
+type ContainerMount = { Type: string; Source: string; Destination: string; Name?: string; Subpath?: string; RW?: boolean };
 type HostConfigMount = { Type?: string; Source?: string; Target?: string; VolumeOptions?: { Subpath?: string } };
 
 async function inspectContainerWorkspace(containerName: string): Promise<{ WorkingDir: string; Mounts: ContainerMount[] }> {
@@ -1536,15 +2275,22 @@ export function containerRepoPathFromMounts(
     mounts: ContainerMount[],
     pinned?: { volume: string; subpath: string },
 ): string | undefined {
+    // Git writes through the resolved path (checkout, commit), and a sandbox may
+    // mount the same repository twice, once read-only. A read-only mount is used
+    // only when no writable mount maps the repository; docker inspect lists
+    // mounts in no fixed order, so the choice must not depend on it.
+    const writableFirst = (a: ContainerMount, b: ContainerMount) => Number(b.RW !== false) - Number(a.RW !== false);
     const bind = mounts
         .filter(m => m.Type === "bind" && (hostRepoPath === m.Source || hostRepoPath.startsWith(`${m.Source}/`)))
-        .sort((a, b) => b.Source.length - a.Source.length)[0];
+        .sort((a, b) => writableFirst(a, b) || b.Source.length - a.Source.length)[0];
     if (bind) {
         const relative = path.relative(bind.Source, hostRepoPath);
         return relative ? path.posix.join(bind.Destination, relative.split(path.sep).join(path.posix.sep)) : bind.Destination;
     }
 
-    const volume = mounts.find(m => m.Type === "volume" && m.Name === hostRepoPath);
+    const volume = mounts
+        .filter(m => m.Type === "volume" && m.Name === hostRepoPath)
+        .sort(writableFirst)[0];
     if (volume) return volume.Destination;
 
     // Pinned sandbox mounts are subpaths of a per-allowlist-base volume.
@@ -1552,7 +2298,7 @@ export function containerRepoPathFromMounts(
         const contains = (outer: string) => outer === "." || pinned.subpath === outer || pinned.subpath.startsWith(`${outer}/`);
         const sub = mounts
             .filter(m => m.Type === "volume" && m.Name === pinned.volume && contains(m.Subpath || "."))
-            .sort((a, b) => (b.Subpath || ".").length - (a.Subpath || ".").length)[0];
+            .sort((a, b) => writableFirst(a, b) || (b.Subpath || ".").length - (a.Subpath || ".").length)[0];
         if (sub) {
             const outer = sub.Subpath || ".";
             const relative = outer === "." ? pinned.subpath : pinned.subpath.slice(outer.length + 1);
@@ -1596,7 +2342,9 @@ export async function resolveContainerRepoPath(
     } = {
         getStatus: getStackStatus,
         inspect: async (name) => (await inspectContainerWorkspace(name)).Mounts,
-        pin: pinMountSource,
+        // Lookup only (maps onto a mount the container already has): a group
+        // folder used as the workspace sits under the Box-owned groups root.
+        pin: (hostRepoPath) => pinMountSource(hostRepoPath, { scopes: ["groups"] }),
     },
 ): Promise<RepoPathResolution> {
     const fail = (reason: string, mounts?: ContainerMount[]): { reason: string } => {
@@ -1634,7 +2382,17 @@ export async function resolveContainerRepoPath(
 }
 
 // --- TOOL REGISTRATION ---
-export function registerTools(s: McpServer, updateRegistry = true) {
+/**
+ * The two server methods registerTools uses. A v1 McpServer satisfies it directly;
+ * the 2026-07-28 HTTP lane passes an adapter over the SDK v2 McpServer.
+ */
+export interface ToolHost {
+    // `any`: handlers cast their own args and ignore the SDK-specific extra context.
+    tool(name: string, description: string, schema: Record<string, z.ZodType>, cb: (args: any, extra: any) => Promise<any>): unknown;
+    sendLoggingMessage(params: { level: "info"; data: string }): Promise<void>;
+}
+
+export function registerTools(s: ToolHost, updateRegistry = true) {
     // Typed wrapper around s.tool() that breaks Zod's deep type inference.
     // Without this, tsc OOMs resolving Zod 3.25 + MCP SDK generic chains.
     // All tool handlers cast args manually, so the inferred schema type is unused.
@@ -1648,7 +2406,7 @@ export function registerTools(s: McpServer, updateRegistry = true) {
         if (updateRegistry) {
             toolRegistry.set(name, { description, schema, handler: tracked });
         }
-        return (s.tool.bind(s) as any)(name, description, schema, tracked);
+        return s.tool(name, description, schema, tracked);
     };
 
     /** Fire-and-forget MCP log notification; a failed send must not interrupt tool execution. */
@@ -1854,20 +2612,33 @@ export function registerTools(s: McpServer, updateRegistry = true) {
                     };
                 }
 
+                // Same gate for the variable-length project mounts, before any container stops.
+                const projectMountsError = (await validateProjectMounts(composeEnv)).error;
+                if (projectMountsError) {
+                    logger.warn(projectMountsError);
+                    return {
+                        content: [{ type: "text", text: projectMountsError }],
+                        isError: true,
+                    };
+                }
+
                 // Board may select a workspace path that does not exist yet.
                 // Docker's bind-mount auto-creation leaves it root/nobody-owned,
                 // so create/check approved writable directories before stopping
                 // the current instance or letting Compose create any mounts.
                 const directoryDocker = process.env.SANDBOX_HOST_DIR ? execDocker : undefined;
+                // Each directory is pinned with the Box-owned roots its key may use.
+                const pinFor = (key: string, value: string) => (dir: string) =>
+                    pinMountSource(dir, { scopes: mountKeyScopes(key, value, composeEnv.GROUP_DIR) });
                 if (composeEnv.LOCAL_REPO) {
-                    await prepareSandboxDirectory(composeEnv.LOCAL_REPO, "workspace", directoryDocker);
+                    await prepareSandboxDirectory(composeEnv.LOCAL_REPO, "workspace", directoryDocker, pinFor("LOCAL_REPO", composeEnv.LOCAL_REPO));
                 }
                 if (env?.GROUP_DIR?.startsWith("@group") && composeEnv.GROUP_DIR) {
                     // A project's group directory is created on its box.
-                    await prepareSandboxDirectory(composeEnv.GROUP_DIR, "workspace", directoryDocker);
+                    await prepareSandboxDirectory(composeEnv.GROUP_DIR, "workspace", directoryDocker, pinFor("GROUP_DIR", composeEnv.GROUP_DIR));
                 }
                 if (composeEnv.IPC_MOUNT) {
-                    await prepareSandboxDirectory(path.join(composeEnv.IPC_MOUNT, projectName), "IPC", directoryDocker);
+                    await prepareSandboxDirectory(path.join(composeEnv.IPC_MOUNT, projectName), "IPC", directoryDocker, pinFor("IPC_MOUNT", composeEnv.IPC_MOUNT));
                 }
 
                 if (composeEnv.AGENT_HOME) {
@@ -1879,6 +2650,8 @@ export function registerTools(s: McpServer, updateRegistry = true) {
                 // it would re-follow any symlink swapped in after validation.
                 const pinned = await pinSandboxMounts(composeEnv, projectName, toHostPath(stack.path), execDocker, stack.path);
                 Object.assign(composeEnv, pinned.env);
+                // Consumed above: the container environment never carries it.
+                delete composeEnv[PROJECT_MOUNTS_KEY];
 
                 // Docker start events from this recreate must not trigger a
                 // concurrent resume of the project hook.
@@ -1903,6 +2676,9 @@ export function registerTools(s: McpServer, updateRegistry = true) {
                 await startStack(stack.path, projectName, composeEnv, localLog, pinned.pins);
                 invalidatePsCache();
                 output.push(`Stack ${name} (instance: ${projectName}) started successfully.`);
+                if (pinned.skippedProjectMounts.length > 0) {
+                    output.push(`Skipped project mounts (folder missing, not a directory or reached through a symlink): ${pinned.skippedProjectMounts.join(", ")}`);
+                }
 
                 // Resolve the agent container's REAL hostname for relay-token
                 // registration. The relay derives its lookup key from the
@@ -2334,7 +3110,7 @@ export function registerTools(s: McpServer, updateRegistry = true) {
                 };
             }
             if (!resolved.ok) throw new Error("Trusted command resolution invariant failed");
-            const { COMPOSE_FILE: _ignoredComposeFile, ...filteredEnv } = await filterEnvPassthrough(stackPath, env ?? {});
+            const { COMPOSE_FILE: _ignoredComposeFile, [PROJECT_MOUNTS_KEY]: _projectMounts, ...filteredEnv } = await filterEnvPassthrough(stackPath, env ?? {});
 
             try {
                 let abortController: AbortController | undefined;
@@ -2513,9 +3289,15 @@ export function registerTools(s: McpServer, updateRegistry = true) {
                 const urlError = validateRemoteUrl(remoteUrl);
                 if (urlError) return { content: [{ type: "text", text: `Invalid remoteUrl: ${urlError}` }], isError: true };
             }
+            // A localRepo outside the allowlist passes only as the sandbox's own mounted group-folder workspace.
+            let mountedWorkspace: HostRepo | undefined;
             if (needsSsh && localRepoArg) {
                 const mountError = await validateLocalRepoArg(localRepoArg);
-                if (mountError) return { content: [{ type: "text", text: mountError }], isError: true };
+                if (mountError) {
+                    mountedWorkspace = await mountedGroupWorkspace(localRepoArg,
+                        () => resolveHostRepo(stackPath, service || "agent", projectName, ""));
+                    if (!mountedWorkspace) return { content: [{ type: "text", text: mountError }], isError: true };
+                }
             }
 
             if (needsSsh && !sshKeysPath) {
@@ -2556,9 +3338,10 @@ export function registerTools(s: McpServer, updateRegistry = true) {
             }
 
             try {
-                const resolvedRepo = localRepoArg
-                    ? { path: localRepoArg }
-                    : await resolveHostRepo(stackPath, service || "agent", projectName, stackEnv.LOCAL_REPO || `${projectName}_workspace`);
+                const resolvedRepo: HostRepo = mountedWorkspace
+                    ?? (localRepoArg
+                        ? { path: localRepoArg }
+                        : await resolveHostRepo(stackPath, service || "agent", projectName, stackEnv.LOCAL_REPO || `${projectName}_workspace`));
                 const repoPath = resolvedRepo.path;
 
                 const remoteOpts = { repoPath, repoSubpath: resolvedRepo.subpath, sshKeysPath: sshKeysPath!, onLog: sendLog, remoteUrl, projectName };
@@ -2663,6 +3446,17 @@ export function registerTools(s: McpServer, updateRegistry = true) {
                 } catch {
                     return { branches: [], known: false };
                 }
+            };
+
+            const syncAndWritePreview = async (worktreePath: string): Promise<number | undefined> => {
+                if (!branch) return undefined;
+                const live = await getLiveBranches();
+                const port = await syncWorktreePreview({
+                    stackDir: stackPath, projectName, branch, mode: "add",
+                    liveBranches: live.branches, liveKnown: live.known,
+                });
+                await writeWorktreePreviewUrl(execShell, worktreePath, port);
+                return port;
             };
 
             if (action === "list") {
@@ -2771,19 +3565,14 @@ export function registerTools(s: McpServer, updateRegistry = true) {
                             // is missing them → app 500s.
                             const hostWorktreePath = `${displayRepo}/${worktreePath}`;
                             await provisionWorktreeSymlinks(execGit, execShell, worktreePath, symlinkFiles);
+                            const reusePort = await syncAndWritePreview(worktreePath);
                             await runWorktreeSetup(
                                 execGit,
                                 execShell,
                                 worktreePath,
-                                { ...provisionEnv, WT_ACTION: "reuse" },
+                                withPreviewUrl({ ...provisionEnv, WT_ACTION: "reuse" }, reusePort),
                                 strictHooks,
                             );
-                            const liveReuse = await getLiveBranches();
-                            const reusePort = await syncWorktreePreview({
-                                stackDir: stackPath, projectName, branch, mode: "add",
-                                liveBranches: liveReuse.branches, liveKnown: liveReuse.known,
-                            });
-                            await writeWorktreePreviewUrl(execShell, worktreePath, reusePort);
                             const reusePortLine = reusePort ? `\npreview_port=${reusePort}` : "";
                             return {
                                 content: [{ type: "text", text: `worktree_path=${hostWorktreePath}${reusePortLine}\nWorktree already exists, reusing` }],
@@ -2822,18 +3611,30 @@ export function registerTools(s: McpServer, updateRegistry = true) {
                     // appears between the check and the add (race), a genuine git failure of the
                     // `-b` attempt still falls back to the existing-branch form. A signal kill
                     // is not a git failure, so it skips the fallback (same dead container).
-                    const attemptAdd = async () => {
-                        const exists = await execGit(`show-ref --verify --quiet ${shellQuote(`refs/heads/${branch}`)}`);
-                        if (exists.code === 0) return execGit(`worktree add ${qWt} ${qBranch}`);
+                    const initialBranchRef = await execGit(`show-ref --verify --quiet ${shellQuote(`refs/heads/${branch}`)}`);
+                    const branchMissingBefore = initialBranchRef.code === 1;
+
+                    const attemptAdd = async (knownExists?: boolean) => {
+                        const exists = knownExists ?? (
+                            (await execGit(`show-ref --verify --quiet ${shellQuote(`refs/heads/${branch}`)}`)).code === 0
+                        );
+                        if (exists) {
+                            return {
+                                result: await execGit(`worktree add ${qWt} ${qBranch}`),
+                                createdBranch: branchMissingBefore,
+                            };
+                        }
                         let r = await execGit(`worktree add ${qWt} -b ${qBranch} ${qBase}`);
-                        if (r.code !== 0 && !isSignalKill(r)) {
+                        if (r.code === 0) return { result: r, createdBranch: true };
+                        if (!isSignalKill(r)) {
                             logger.warn({ error: describeFailure(r) }, "[sandbox_worktree:add] first attempt failed");
                             r = await execGit(`worktree add ${qWt} ${qBranch}`);
+                            return { result: r, createdBranch: false };
                         }
-                        return r;
+                        return { result: r, createdBranch: false };
                     };
 
-                    let result = await attemptAdd();
+                    let { result, createdBranch } = await attemptAdd(initialBranchRef.code === 0);
 
                     // One immediate retry rescues a rare one-off SIGKILL; a persistently
                     // wedged/OOM container fails again and falls through to the clear error
@@ -2846,7 +3647,7 @@ export function registerTools(s: McpServer, updateRegistry = true) {
                         // into a misleading "already exists".
                         await removeWorktreeAdminDir(execShell, worktreePath, branch);
                         await execShell(`rm -rf ${qWt}`);
-                        result = await attemptAdd();
+                        ({ result, createdBranch } = await attemptAdd());
                     }
 
                     if (result.code !== 0) {
@@ -2857,23 +3658,36 @@ export function registerTools(s: McpServer, updateRegistry = true) {
                     }
 
                     // Symlink worktreeFiles (vendor/storage/…) from main checkout,
-                    // then run the repo's optional post-provision setup (build).
+                    // sync the per-worktree nginx preview (writing .preview-url),
+                    // then run the repo's optional post-provision setup hook.
                     await provisionWorktreeSymlinks(execGit, execShell, worktreePath, symlinkFiles);
-                    await runWorktreeSetup(
-                        execGit,
-                        execShell,
-                        worktreePath,
-                        { ...provisionEnv, WT_ACTION: "add" },
-                        strictHooks,
-                    );
-
-                    // Per-worktree nginx preview server (best-effort; opt-in per stack)
-                    const liveAdd = await getLiveBranches();
-                    const previewPort = await syncWorktreePreview({
-                        stackDir: stackPath, projectName, branch, mode: "add",
-                        liveBranches: liveAdd.branches, liveKnown: liveAdd.known,
-                    });
-                    await writeWorktreePreviewUrl(execShell, worktreePath, previewPort);
+                    const previewPort = await syncAndWritePreview(worktreePath);
+                    const setupEnv = withPreviewUrl({ ...provisionEnv, WT_ACTION: "add" }, previewPort);
+                    try {
+                        await runWorktreeSetup(
+                            execGit,
+                            execShell,
+                            worktreePath,
+                            setupEnv,
+                            strictHooks,
+                        );
+                    } catch (setupErr) {
+                        if (!strictHooks) throw setupErr;
+                        const cleanupLine = await cleanupFailedNewWorktree({
+                            execGit,
+                            execShell,
+                            worktreePath,
+                            branch,
+                            provisionEnv: withPreviewUrl(provisionEnv, previewPort),
+                            createdBranch,
+                            hadPreview: previewPort !== undefined,
+                            removePreview: () => removeWorktreePreview(stackPath, projectName, branch),
+                        });
+                        return {
+                            content: [{ type: "text", text: `Worktree add failed: ${setupErr}\n${cleanupLine}` }],
+                            isError: true,
+                        };
+                    }
                     const previewPortLine = previewPort ? `\npreview_port=${previewPort}` : "";
 
                     // Return the host-side worktree path
@@ -2996,23 +3810,17 @@ export function registerTools(s: McpServer, updateRegistry = true) {
                     }
 
                     await provisionWorktreeSymlinks(execGit, execShell, worktreePath, symlinkFiles);
+                    // Reset may create a missing worktree or restore one after a
+                    // sandbox restart. Refresh its preview and write .preview-url
+                    // before setup so the setup hook sees WT_PREVIEW_URL and .preview-url.
+                    const resetPort = await syncAndWritePreview(worktreePath);
                     await runWorktreeSetup(
                         execGit,
                         execShell,
                         worktreePath,
-                        { ...provisionEnv, WT_ACTION: "reset" },
+                        withPreviewUrl({ ...provisionEnv, WT_ACTION: "reset" }, resetPort),
                         strictHooks,
                     );
-
-                    // Reset may create a missing worktree or restore one after a
-                    // sandbox restart. Refresh its preview just like add/reuse
-                    // and rewrite .preview-url if the stack opts in.
-                    const liveReset = await getLiveBranches();
-                    const resetPort = await syncWorktreePreview({
-                        stackDir: stackPath, projectName, branch, mode: "add",
-                        liveBranches: liveReset.branches, liveKnown: liveReset.known,
-                    });
-                    await writeWorktreePreviewUrl(execShell, worktreePath, resetPort);
                     const resetPortLine = resetPort ? `\npreview_port=${resetPort}` : "";
 
                     return {
@@ -3326,7 +4134,7 @@ export function registerTools(s: McpServer, updateRegistry = true) {
                         logger.warn(`[sandbox_branch:merge] branch "${branch}" does not exist — treating as already merged`);
                         await cleanupBranchArtifacts(false, "merge");
                         return {
-                            content: [{ type: "text", text: JSON.stringify({ merged: true, pushed: false, output: "Branch already deleted (previously merged)" }) }],
+                            content: [{ type: "text", text: JSON.stringify({ merged: true, pushed: false, output: "Branch already deleted (previously merged)", mergeCommit: null }) }],
                         };
                     }
                     const baseResolved = await execGit(`rev-parse --verify ${shellQuote(`${baseBranch}^{commit}`)}`);
@@ -3371,14 +4179,83 @@ export function registerTools(s: McpServer, updateRegistry = true) {
                             : "[env] default checkout is dirty; linked-repository merge was not attempted.");
                     }
 
+                    let hookCheck: { ran: true; ok: true } | undefined;
+                    let expectedBaseSha: string | undefined;
+                    let expectedBranchSha: string | undefined;
                     if (!nothingToMerge) {
+                        const checkedBaseSha = (baseResolved.stdout || "").trim();
+                        const checkedBranchSha = (branchExistsResult.stdout || "").trim();
+                        const preflightBaseRef = GIT_HEX_OID.test(checkedBaseSha) ? checkedBaseSha : baseBranch;
+                        const preflightBranchRef = GIT_HEX_OID.test(checkedBranchSha) ? checkedBranchSha : branch;
+
                         // Preflight the primary repository without mutating its
                         // default checkout. Linked-repository merge hooks run
                         // only after this confirms the primary merge is viable.
-                        const primaryPreflight = await execGit(`merge-tree --write-tree ${shellQuote(baseBranch)} ${shellQuote(branch)}`);
+                        const primaryPreflight = await execGit(`merge-tree --write-tree ${shellQuote(preflightBaseRef)} ${shellQuote(preflightBranchRef)}`);
                         if (primaryPreflight.code !== 0) {
                             const out = primaryPreflight.stderr || primaryPreflight.stdout;
                             return refuseMerge(out || "CONFLICT (primary): merge preflight failed");
+                        }
+                        const mergeTreeId = (primaryPreflight.stdout || "").trim().split(/\r?\n/)[0]?.trim() || "";
+                        if (usesWorktree && strictHooks && worktreeHookMergeCheckEnabled(stackEnv)) {
+                            const checkResult = await runMergeWorktreeHookCheck({
+                                execGit,
+                                execShell,
+                                stackPath,
+                                stackEnv,
+                                projectName,
+                                baseBranch,
+                                branch,
+                                baseSha: checkedBaseSha,
+                                branchSha: checkedBranchSha,
+                                mergeTreeId,
+                                taskWorktreePath: wtRel,
+                            });
+                            if (checkResult.ran) {
+                                if (!checkResult.ok) {
+                                    return refuseMerge(checkResult.message);
+                                }
+                                if (!GIT_HEX_OID.test(checkedBaseSha) || !GIT_HEX_OID.test(checkedBranchSha)) {
+                                    return refuseMerge("[hook-check] missing checked revision SHA after hook check; refusing to merge");
+                                }
+                                // Revalidate both revisions before running authoritative merge hooks or
+                                // mutating the default checkout, so a concurrent advance cannot land an
+                                // unchecked combination of hooks under hookCheck.ok === true.
+                                const curBase = await execGit(`rev-parse --verify ${shellQuote(`${baseBranch}^{commit}`)}`);
+                                if (curBase.code !== 0) {
+                                    return refuseMerge(`[hook-check] could not revalidate base branch ${baseBranch} after hook check: ${gitDetail(curBase)}`);
+                                }
+                                const curBranch = await execGit(`rev-parse --verify ${shellQuote(`${branch}^{commit}`)}`);
+                                if (curBranch.code !== 0) {
+                                    return refuseMerge(`[hook-check] could not revalidate branch ${branch} after hook check: ${gitDetail(curBranch)}`);
+                                }
+                                const curBaseSha = (curBase.stdout || "").trim();
+                                const curBranchSha = (curBranch.stdout || "").trim();
+                                if (curBaseSha !== checkedBaseSha || curBranchSha !== checkedBranchSha) {
+                                    const moved: string[] = [];
+                                    if (curBaseSha !== checkedBaseSha) {
+                                        moved.push(`${baseBranch} (${checkedBaseSha.slice(0, 7)} -> ${curBaseSha.slice(0, 7)})`);
+                                    }
+                                    if (curBranchSha !== checkedBranchSha) {
+                                        moved.push(`${branch} (${checkedBranchSha.slice(0, 7)} -> ${curBranchSha.slice(0, 7)})`);
+                                    }
+                                    return refuseMerge(`[hook-check] ${moved.join(" and ")} changed during hook check; refusing to merge an unchecked result`);
+                                }
+                                expectedBaseSha = checkedBaseSha;
+                                expectedBranchSha = checkedBranchSha;
+                                hookCheck = { ran: true, ok: true };
+                            } else if (GIT_HEX_OID.test(checkedBranchSha)) {
+                                // Ensure the task branch did not advance after the diff check skipped the hook check.
+                                const curBranch = await execGit(`rev-parse --verify ${shellQuote(`${branch}^{commit}`)}`);
+                                if (curBranch.code !== 0) {
+                                    return refuseMerge(`[hook-check] could not revalidate branch ${branch} before merge: ${gitDetail(curBranch)}`);
+                                }
+                                const curBranchSha = (curBranch.stdout || "").trim();
+                                if (curBranchSha !== checkedBranchSha) {
+                                    return refuseMerge(`[hook-check] ${branch} (${checkedBranchSha.slice(0, 7)} -> ${curBranchSha.slice(0, 7)}) changed before merge; refusing to merge an unchecked result`);
+                                }
+                                expectedBranchSha = checkedBranchSha;
+                            }
                         }
                     }
 
@@ -3389,11 +4266,18 @@ export function registerTools(s: McpServer, updateRegistry = true) {
                     const nestedMerge = await runAuthoritativeHook("worktree-merge.sh", "merge");
                     const nestedRepositories = hookRepositories(nestedMerge.data);
 
+                    let mergeCommit: string | null = null;
                     if (!nothingToMerge) {
                         // 3. The default checkout belongs to users and chat agents.
                         //    Refuse a dirty checkout before checkout/merge mutates it;
                         //    the caller can retry after committing or manually stashing.
-                        const defaultMerge = await mergeIntoCleanDefaultCheckout({ branch, baseBranch, execGit });
+                        const defaultMerge = await mergeIntoCleanDefaultCheckout({
+                            branch,
+                            baseBranch,
+                            execGit,
+                            expectedBaseSha,
+                            expectedBranchSha,
+                        });
                         if (!defaultMerge.merged) {
                             logger.warn(
                                 { branch, output: defaultMerge.output.trim().slice(0, 2000) },
@@ -3412,31 +4296,48 @@ export function registerTools(s: McpServer, updateRegistry = true) {
                                         ...defaultMerge,
                                         output: partialOutput,
                                         repositories: publicNestedRepositories,
+                                        ...(hookCheck && !defaultMerge.output.startsWith("[hook-check]") ? { hookCheck } : {}),
                                     }),
                                 }],
                                 isError: true,
                             };
                         }
+                        mergeCommit = defaultMerge.mergeCommit;
                         logger.info(`[sandbox_branch:merge] merged successfully`);
                         if (nestedMerge.present && nestedMerge.output) {
                             logger.info(
-                                { branch, nested: nestedMerge.data ?? nestedMerge.output.slice(-2000) },
+                                { branch, nested: summarizeNestedMergeForLog(nestedMerge.data) ?? nestedMerge.output.slice(-2000) },
                                 "[sandbox_branch:merge] linked repositories merged",
                             );
                         }
                     }
 
-                    // A branch-mode commit may have checked out the task
-                    // branch in the repository root. The normal merge path
-                    // checks out base inside mergeIntoCleanDefaultCheckout;
-                    // the already-merged path must do so explicitly before
-                    // deleting the task branch.
-                    if (!usesWorktree && nothingToMerge) {
+                    // The normal merge path checks out base inside
+                    // mergeIntoCleanDefaultCheckout; the nothing-to-merge path
+                    // must also ensure the default checkout is on base before
+                    // running `.agent/after-merge.sh` (in both worktree and
+                    // branch mode) and before deleting the task branch.
+                    if (nothingToMerge) {
                         const checkoutBase = await execGit(`checkout ${shellQuote(baseBranch)}`);
                         if (checkoutBase.code !== 0) {
                             return refuseMerge(`[env] failed to checkout ${baseBranch} before branch cleanup: ${checkoutBase.stderr || checkoutBase.stdout}`);
                         }
                     }
+
+                    // Run optional post-merge hook in the default checkout root
+                    // on the base branch before task cleanup. Failures are
+                    // reported in `afterMerge` without affecting `merged`,
+                    // `isError`, cleanup, or push.
+                    const afterMerge = await runAfterMergeHook(
+                        execGit,
+                        execShell,
+                        {
+                            ...provisionEnv,
+                            WT_ACTION: "after_merge",
+                            WT_BASE_BRANCH: baseBranch,
+                        },
+                        afterMergeHookTimeoutSeconds(stackEnv),
+                    );
 
                     // 4. Clean up only task-worktree artifacts. Default-checkout
                     // preservation is complete before this independent phase starts.
@@ -3449,6 +4350,9 @@ export function registerTools(s: McpServer, updateRegistry = true) {
                                 merged: true,
                                 pushed: false,
                                 output: `Merged, but task worktree cleanup failed: ${cleanupError}`,
+                                afterMerge,
+                                mergeCommit,
+                                ...(hookCheck ? { hookCheck } : {}),
                             }) }],
                             isError: true,
                         };
@@ -3492,6 +4396,9 @@ export function registerTools(s: McpServer, updateRegistry = true) {
                                 pushed,
                                 output: alreadyMerged ? "Already merged" : "Merged",
                                 repositories: publicRepositories,
+                                afterMerge,
+                                mergeCommit,
+                                ...(hookCheck ? { hookCheck } : {}),
                             }),
                         }],
                     };
@@ -3623,6 +4530,124 @@ export function registerTools(s: McpServer, updateRegistry = true) {
             } finally {
                 await fsp.unlink(envFile).catch(() => { });
             }
+        }
+    );
+
+    // sandbox_code_host - Write to the GitLab/GitHub source issue via ephemeral container
+    if (process.env.ENABLE_GIT_HOST_WRITE) tool(
+        "sandbox_code_host",
+        "Write to a GitLab or GitHub repository (issue comment/close, merge or pull request create/get/comments, author permission lookup, whoami) with the account the relay serves to its agent container for the repository's server, or with the container's GitLab/GitHub project integration when its allowed calls cover the request. Needs a token with write scope. Runs in a temporary container — API tokens never enter the sandbox.",
+        {
+            name: z.string().describe("Name of the sandbox or instance"),
+            action: z.enum(CODE_HOST_ACTIONS).describe("The write operation to perform"),
+            instance: z.string().optional().describe("Instance ID if running multiple copies"),
+            service: z.string().optional().describe("Agent service whose relay client selects the account (default: agent)"),
+            git_repo: z.string().describe("Git remote URL of the GitLab or GitHub repository"),
+            issue_number: z.number().optional().describe("Issue number (positive integer; issue_comment, issue_close)"),
+            mr_number: z.number().optional().describe("Merge/pull request number (positive integer; mr_get, mr_comments)"),
+            body: z.string().optional().describe("Comment text, at most 64 KiB (required for issue_comment)"),
+            source_branch: z.string().optional().describe("Branch to merge from (mr_create)"),
+            target_branch: z.string().optional().describe("Branch to merge into (mr_create)"),
+            title: z.string().optional().describe("Merge/pull request title, at most 255 characters (mr_create)"),
+            description: z.string().optional().describe("Merge/pull request description, at most 64 KiB (mr_create)"),
+            page: z.number().optional().describe("mr_comments page, 100 per page (default 1)"),
+            username: z.string().optional().describe("Login to look up (author_permission on GitHub)"),
+            user_id: z.number().optional().describe("Numeric user id (positive integer; author_permission on GitLab)"),
+        },
+        async (args) => {
+            const { name, instance, service, git_repo, ...params } = args as { name: string; instance?: string; service?: string; git_repo: string } & CodeHostParams;
+            const fail = (text: string) => ({ content: [{ type: "text" as const, text }], isError: true });
+
+            const { stackPath, projectName } = await resolveStackAndProject(name, instance);
+            if (!stackPath) return fail(`Stack or instance not found: ${name}`);
+
+            const repository = parseGitRepository(git_repo);
+            if ("error" in repository) return fail(repository.error);
+            // Run a prepared request's steps in throwaway curl containers. Token and request
+            // body go through a 0600 env-file, not argv (`docker inspect` / `ps aux`).
+            const run = async (request: CodeHostRequest, accountLabel: string): Promise<{ text: string } | { error: string }> => {
+                const envFile = path.join(tmpdir(), `carapa-code-host-${crypto.randomUUID()}.env`);
+                try {
+                    await fsp.writeFile(envFile, codeHostEnvFile(request), { mode: 0o600 });
+                    const parts: Record<string, unknown> = {};
+                    let single = "";
+                    for (const step of request.steps) {
+                        const result = await execDockerRun([
+                            "--env-file", envFile,
+                            "--entrypoint", "sh",
+                            "curlimages/curl:latest",
+                            "-c",
+                            step.command,
+                        ], {
+                            onLog: sendLog,
+                            signal: AbortSignal.timeout(CODE_HOST_TIMEOUT_SECONDS * 1000),
+                        });
+
+                        const parsed = parseCurlResponse(result.stdout || result.stderr || "(no output)");
+                        const part = step.key ? ` (${step.key})` : "";
+                        if (parsed.isError) {
+                            return { error: parsed.statusCode === 0 ? `Invalid API response${part} (no HTTP status):\n${parsed.body}` : `API error${part} (HTTP ${parsed.statusCode}) with ${accountLabel}:\n${parsed.body}` };
+                        }
+                        if (!step.key) {
+                            single = parsed.body;
+                            continue;
+                        }
+                        try {
+                            parts[step.key] = JSON.parse(parsed.body);
+                        } catch {
+                            return { error: `Invalid API response${part} (not JSON):\n${parsed.body}` };
+                        }
+                    }
+                    return { text: request.steps[0].key ? JSON.stringify(parts) : single || "(empty response)" };
+                } catch (error) {
+                    return { error: `Code host operation failed: ${error}` };
+                } finally {
+                    await fsp.unlink(envFile).catch(() => { });
+                }
+            };
+
+            let request: ReturnType<typeof prepareCodeHostRequest> | undefined;
+            let accountLabel = "";
+            try {
+                const hostnames = await resolveAgentRelayHostnames(stackPath, projectName, service || "agent");
+                const accounts = configuredProviderAccounts();
+                // A project integration for this server serves the calls its rules allow, as in the relay.
+                const integration = accounts.codeHostIntegrationFor(hostnames, repository.host);
+                if (integration) {
+                    const label = `${integration.provider === "github" ? "GitHub" : "GitLab"} integration ${integration.label}`;
+                    let projectId: number | undefined;
+                    if (integration.provider === "gitlab") {
+                        // GitLab rules name the project by its numeric id: look it up with the integration's token.
+                        const lookup = prepareGitlabProjectLookup(git_repo, integration);
+                        const found = "error" in lookup ? lookup : await run(lookup, label);
+                        if ("text" in found) {
+                            try {
+                                const id = (JSON.parse(found.text) as { id?: unknown }).id;
+                                if (typeof id === "number" && Number.isSafeInteger(id) && id > 0) projectId = id;
+                            } catch { /* not JSON: no id */ }
+                        }
+                        if (projectId === undefined) logger.warn({ name, error: "error" in found ? found.error : "no project id" }, "GitLab integration could not resolve the project id; using the ordinary account");
+                    }
+                    if (integration.provider === "github" || projectId !== undefined) {
+                        const candidate = prepareCodeHostRequest(git_repo, integration, params, projectId);
+                        if ("error" in candidate || codeHostRequestAllowed(candidate, integration.allow)) {
+                            request = candidate;
+                            accountLabel = label;
+                        }
+                    }
+                }
+                if (!request) {
+                    const account = accounts.codeHostAccountFor(hostnames, repository.host);
+                    accountLabel = `${account.provider === "github" ? "GitHub" : "GitLab"} account ${account.label}`;
+                    request = prepareCodeHostRequest(git_repo, account, params);
+                }
+            } catch (error) {
+                return fail(`Code host account unavailable: ${error instanceof Error ? error.message : String(error)}`);
+            }
+            if ("error" in request) return fail(request.error);
+
+            const outcome = await run(request, accountLabel);
+            return "error" in outcome ? fail(outcome.error) : { content: [{ type: "text", text: outcome.text }] };
         }
     );
 

@@ -480,12 +480,98 @@ test('the SNI bridge refuses relay_private_hosts names like relay_domains', asyn
   expect(stderr).toContain('[sni-bridge] reject SNI=gl.googleapis.com (relay-only host)');
 });
 
+// Generates squid config through the real policy collector and generator, in a
+// child process with its own config/state dirs under a temp root.
+async function generateSquidConfFor(networkBaseYaml) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'api-relay-policy-gen-'));
+  try {
+    fs.mkdirSync(path.join(root, 'config', 'policies'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'stacks'));
+    fs.mkdirSync(path.join(root, 'state'));
+    fs.writeFileSync(path.join(root, 'config', 'policies', 'network-base.yaml'), networkBaseYaml);
+    const policyPath = fileURLToPath(new URL('../src/network-policy.ts', import.meta.url));
+    const script = path.join(root, 'gen.mjs');
+    fs.writeFileSync(script, `const { collectDomainPolicy, generateSquidConf } = await import(${JSON.stringify(policyPath)});\n` +
+      "process.stdout.write(generateSquidConf(await collectDomainPolicy(), [], ['172.20.0.5']));\n");
+    const child = spawn(process.execPath, [script], {
+      env: { ...process.env, CARAPA_BOX_CONFIG_DIR: path.join(root, 'config'), SANDBOX_STACKS_DIR: path.join(root, 'stacks'), CARAPA_BOX_STATE_DIR: path.join(root, 'state') },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    const [code] = await once(child, 'exit');
+    if (code !== 0) throw new Error(`policy generation failed: ${stderr}`);
+    return stdout;
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test('the SNI bridge refuses a non-exclusive relay_private_hosts host from the generated squid config', async () => {
+  const conf = await generateSquidConfFor('relay_private_hosts:\n  - {host: gl.googleapis.com, dst: 10.44.0.1/32, exclusive: false}\n');
+  expect(conf).toContain('acl relay_private_host_0 dstdomain -n gl.googleapis.com\n');
+  expect(conf).toContain('http_access allow CONNECT SSL_ports relay_src relay_private_host_0 relay_private_dst_0\n');
+  expect(conf).not.toContain('http_access deny relay_private_host_0');
+
+  const { stdout, stderr, connects } = await runSniBridge(conf, ['gl.googleapis.com', 'ok.googleapis.com']);
+
+  expect(stdout).toContain('CLOSED 1');
+  expect(connects).toEqual(['CONNECT ok.googleapis.com:443 HTTP/1.1']);
+  expect(stderr).toContain('[sni-bridge] reject SNI=gl.googleapis.com (relay-only host)');
+});
+
 test('the SNI bridge refuses every tunnel when the generated squid config is unreadable', async () => {
   const { stdout, stderr, connects } = await runSniBridge(null, ['ok.googleapis.com']);
 
   expect(stdout).toContain('CLOSED 0');
   expect(connects).toEqual([]);
   expect(stderr).toContain('ENOENT');
+});
+
+test('/google sends the key as a Bearer token only to the OpenAI-compatible endpoint', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'api-relay-google-test-'));
+  fs.writeFileSync(path.join(root, 'default.json'), JSON.stringify({ providers: {}, services: {} }));
+  const calls = [];
+  const relay = startApiRelay({
+    port: 0,
+    host: '127.0.0.1',
+    clientsDir: root,
+    env: { HTTP_PROXY: 'http://127.0.0.1:1', GOOGLE_API_KEY: 'gemini-key', SECRETS_DIR: root, SNI_BRIDGE_PORT: '0' },
+    externalRequest: async (provider, targetPath, method, headers) => {
+      calls.push({ host: provider.host, targetPath, headers });
+      const upstream = new Readable({ read() { this.push(null); } });
+      upstream.statusCode = 200;
+      upstream.headers = { 'content-type': 'application/json' };
+      return upstream;
+    },
+  });
+  try {
+    if (!relay.server.listening) await once(relay.server, 'listening');
+    const post = route => new Promise((resolve, reject) => {
+      const request = http.request({ hostname: '127.0.0.1', port: relay.server.address().port, method: 'POST', path: route,
+        headers: { 'content-type': 'application/json', authorization: 'Bearer sandbox', 'x-goog-api-key': 'sandbox' } }, response => {
+        response.resume();
+        response.once('end', () => resolve(response.statusCode));
+      });
+      request.once('error', reject);
+      request.end('{}');
+    });
+
+    expect(await post('/google/v1beta/openai/chat/completions')).toBe(200);
+    expect(await post('/google/v1beta/models/gemini-3.8-flash:generateContent')).toBe(200);
+    const [compat, native] = calls;
+    expect([compat.host, compat.targetPath]).toEqual(['generativelanguage.googleapis.com', '/v1beta/openai/chat/completions']);
+    expect(compat.headers.authorization).toBe('Bearer gemini-key');
+    expect(compat.headers['x-goog-api-key']).toBeUndefined();
+    expect(native.headers['x-goog-api-key']).toBe('gemini-key');
+    expect(native.headers.authorization).toBeUndefined();
+  } finally {
+    relay.server.closeAllConnections?.();
+    relay.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('/anthropic-api spends the API key while /anthropic keeps the subscription OAuth', async () => {

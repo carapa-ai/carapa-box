@@ -2,7 +2,8 @@ import type { CarapaRunEventV1 } from './run-v1';
 import { RunV1Writer } from './run-v1';
 
 type JsonRecord = Record<string, unknown>;
-const record = (value: unknown): JsonRecord => value && typeof value === 'object' && !Array.isArray(value) ? value as JsonRecord : {};
+const isRecord = (value: unknown): value is JsonRecord => !!value && typeof value === 'object' && !Array.isArray(value);
+const record = (value: unknown): JsonRecord => isRecord(value) ? value : {};
 const string = (...values: unknown[]): string => values.find((value): value is string => typeof value === 'string' && value.length > 0) || '';
 const number = (value: unknown): number | undefined => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
 
@@ -160,7 +161,9 @@ export class ClaudeRunV1Adapter {
       return;
     }
     if (event.type === 'user') {
-      for (const blockValue of Array.isArray(record(event.message).content) ? record(event.message).content as unknown[] : []) {
+      const blocks = Array.isArray(record(event.message).content) ? record(event.message).content as unknown[] : [];
+      const singleResult = blocks.filter(value => record(value).type === 'tool_result').length === 1;
+      for (const blockValue of blocks) {
         const block = record(blockValue);
         if (block.type !== 'tool_result') continue;
         const id = string(block.tool_use_id);
@@ -172,7 +175,12 @@ export class ClaudeRunV1Adapter {
         if (!id || !this.tools.has(id)) continue;
         const name = this.tools.get(id) || 'tool';
         const failed = block.is_error === true;
-        this.writer.append({ type: 'tool_call', id, status: failed ? 'failed' : 'completed', name, category: toolCategory(name), output: block.content, ...(failed ? { error: { message: 'Claude tool failed', details: block.content } } : {}) });
+        // Claude Code puts an MCP result's structuredContent and _meta in the event's top-level
+        // tool_use_result, not in the block; the strict event has no field for them, so they go inside `output`.
+        const mcpResult = singleResult && name.startsWith('mcp__') ? record(event.tool_use_result) : {};
+        const extras = Object.fromEntries(['structuredContent', '_meta'].filter(key => isRecord(mcpResult[key])).map(key => [key, mcpResult[key]]));
+        const output = Object.keys(extras).length ? { content: block.content, ...extras } : block.content;
+        this.writer.append({ type: 'tool_call', id, status: failed ? 'failed' : 'completed', name, category: toolCategory(name), output, ...(failed ? { error: { message: 'Claude tool failed', details: block.content } } : {}) });
         this.tools.delete(id);
       }
       return;

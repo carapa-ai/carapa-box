@@ -594,6 +594,87 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     await stopRun(second.runDir, readFileSync(join(second.runDir, 'pid'), 'utf8'));
   });
 
+  test('cancels the turn a reloaded session still holds from a dead process, then configures it', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'carapa-acp-stale-turn-'));
+    roots.push(root);
+    const capture = join(root, 'capture.jsonl');
+    const server = join(root, 'stale-turn-acp.ts');
+    // Like Vibe after a sandbox restart: the reloaded session resumes its interrupted turn,
+    // refuses configuration while it runs, and only the second cancel ends it.
+    writeFileSync(
+      server,
+      `import { appendFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+const emit = (value: unknown) => process.stdout.write(JSON.stringify(value) + '\\n');
+let cancels = 0;
+let busy = false;
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const request = JSON.parse(line);
+  appendFileSync(${JSON.stringify(capture)}, JSON.stringify(request) + '\\n');
+  if (request.method === 'initialize') emit({ id: request.id, result: {} });
+  if (request.method === 'session/load') { busy = true; emit({ id: request.id, result: {} }); }
+  if (request.method === 'session/cancel' && ++cancels >= 2) busy = false;
+  if (request.method === 'session/set_config_option') {
+    emit(busy
+      ? { id: request.id, error: { code: -32602, message: 'A turn is already running: turn-stale' } }
+      : { id: request.id, result: {} });
+  }
+  if (request.method === 'session/prompt') emit({ id: request.id, result: { stopReason: busy ? 'refusal' : 'end_turn' } });
+});
+`,
+    );
+    const context = managedContext(root, 'vibe-acp');
+    context.args.sessionId = 'interrupted-session';
+    const contract: AcpHarnessContract = {
+      id: 'vibe-acp',
+      restore: 'load',
+      process: () => ({ command: [process.execPath, server] }),
+      configure: (_context, sessionId) => [
+        { method: 'session/set_config_option', params: { sessionId, configId: 'model', value: 'm' } },
+      ],
+    };
+    expect(await runAcpHarness(context, contract)).toBe(0);
+    const methods = readFileSync(capture, 'utf8').trim().split('\n').map((line) => JSON.parse(line).method);
+    expect(methods.slice(0, 3)).toEqual(['initialize', 'session/load', 'session/cancel']);
+    expect(methods.filter((method) => method === 'session/set_config_option')).toHaveLength(2);
+    expect(methods.at(-1)).toBe('session/prompt');
+    await stopRun(context.runDir, readFileSync(join(context.runDir, 'pid'), 'utf8'));
+  });
+
+  test('does not retry configuration a fresh session refuses', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'carapa-acp-busy-new-'));
+    roots.push(root);
+    const capture = join(root, 'capture.jsonl');
+    const server = join(root, 'busy-acp.ts');
+    writeFileSync(
+      server,
+      `import { appendFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+const emit = (value: unknown) => process.stdout.write(JSON.stringify(value) + '\\n');
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const request = JSON.parse(line);
+  appendFileSync(${JSON.stringify(capture)}, JSON.stringify(request) + '\\n');
+  if (request.method === 'initialize') emit({ id: request.id, result: {} });
+  if (request.method === 'session/new') emit({ id: request.id, result: { sessionId: 'fresh' } });
+  if (request.method === 'session/set_config_option') emit({ id: request.id, error: { code: -32602, message: 'A turn is already running: turn-x' } });
+});
+`,
+    );
+    const context = managedContext(root, 'vibe-acp');
+    const contract: AcpHarnessContract = {
+      id: 'vibe-acp',
+      restore: 'load',
+      process: () => ({ command: [process.execPath, server] }),
+      configure: (_context, sessionId) => [
+        { method: 'session/set_config_option', params: { sessionId, configId: 'model', value: 'm' } },
+      ],
+    };
+    expect(await runAcpHarness(context, contract)).not.toBe(0);
+    const methods = readFileSync(capture, 'utf8').trim().split('\n').map((line) => JSON.parse(line).method);
+    expect(methods).not.toContain('session/cancel');
+    expect(methods.filter((method) => method === 'session/set_config_option')).toHaveLength(1);
+  });
+
   test('replaces a warm Prime process when the model or thinking effort changes', async () => {
     const root = mkdtempSync(join(tmpdir(), 'carapa-prime-launch-'));
     roots.push(root);
@@ -957,4 +1038,33 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     expect(v1Events(interrupted.runDir).at(-1)).not.toMatchObject({ status: 'failed' });
     await stopRun(interrupted.runDir, pidOf(interrupted));
   }, 30_000);
+
+  test('declares form elicitation in initialize only for a contract that opts in', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'carapa-acp-run-'));
+    roots.push(root);
+    const log = join(root, 'initialize.jsonl');
+    const server = join(root, 'fake-acp.ts');
+    writeFileSync(server, `import { appendFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+const emit = (value: unknown) => process.stdout.write(JSON.stringify(value) + '\\n');
+for await (const line of createInterface({ input: process.stdin })) {
+  const request = JSON.parse(line);
+  if (request.method === 'initialize') { appendFileSync(${JSON.stringify(log)}, JSON.stringify(request.params) + '\\n'); emit({ id: request.id, result: { protocolVersion: 1 } }); }
+  if (request.method === 'session/new') emit({ id: request.id, result: { sessionId: 'fake-session' } });
+  if (request.method === 'session/prompt') emit({ id: request.id, result: { stopReason: 'end_turn' } });
+}
+`);
+    const contract = (formElicitation?: boolean): AcpHarnessContract =>
+      ({ id: 'omp-acp', restore: 'resume', formElicitation, process: () => ({ command: [process.execPath, server] }) });
+    for (const [name, flag] of [['plain', undefined], ['form', true]] as const) {
+      const dir = join(root, name);
+      mkdirSync(dir);
+      expect(await runAcpHarness(managedContext(dir, 'omp-acp'), contract(flag))).toBe(0);
+    }
+    const capabilities = readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line).clientCapabilities);
+    expect(capabilities).toEqual([
+      { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+      { fs: { readTextFile: false, writeTextFile: false }, terminal: false, elicitation: { form: {} } },
+    ]);
+  }, 20_000);
 });

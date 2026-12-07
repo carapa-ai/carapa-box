@@ -42,7 +42,9 @@ that shared layout. Remote boxes must see their tree.
 
 1. **Board** — unchanged startup. Optional settings:
    - `CARAPA_RELAY_HUB_SECRET` (≥ 16 chars): shared with the central relay for
-     `GET /api/relay/forwarders/:boxId`.
+     `GET /api/relay/forwarders/:boxId` and for `/api/relay/mcp-elicitations`
+     (user confirmations of MCP services with `mediateElicitation`, see
+     [mcp-connections](mcp-connections.md#user-confirmations-form-elicitation)).
 2. **Local CarapaBox** — keep it as today, or let it dial the hub too:
    - Box now binds `127.0.0.1` by default (`MCP_SANDBOX_HOST`). The compose file
      sets `0.0.0.0` inside the container. Any non-loopback bind requires
@@ -527,9 +529,10 @@ container does. Describe the stack under `openshell.stacks`:
 Not covered: per-objective dashboard servers (ports 3200-3299 inside the sandbox) are not
 published.
 
-Known limits: the project's `.git/hooks` and similar files remain writable by
-the agent, as in container boxes (the Seatbelt profile denies them); anything
-that opens the repository on the host runs them.
+Known limits: the Seatbelt profile denies writes to `.git/hooks` and similar
+files, but the rest of the shared directories stays writable by the agent, as
+in container boxes. Never execute anything from them on the host; see
+[Trust boundary: shared volumes on the host](./security-policies.md#trust-boundary-shared-volumes-on-the-host).
 
 ## Verification checklist (host)
 

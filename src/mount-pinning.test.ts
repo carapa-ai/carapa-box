@@ -35,7 +35,7 @@ function runScenario(allowed: string[], body: string, extraEnv: Record<string, s
     fs.writeFileSync(log, "");
     fs.writeFileSync(path.join(tmp, "config.json"), process.env.FAKE_COMPOSE_CONFIG ?? '{"services":{}}');
     fs.writeFileSync(path.join(fakeBin, "docker"),
-        `#!/bin/sh\necho "$*" >> ${JSON.stringify(log)}\ncase " $* " in *" config "*) cat ${JSON.stringify(path.join(tmp, "config.json"))};; esac\nexit 0\n`,
+        `#!/bin/sh\necho "$*" >> ${JSON.stringify(log)}\ncase " $* " in *" up "*) echo "COMPOSE_FILE=$COMPOSE_FILE" >> ${JSON.stringify(log)};; esac\ncase " $* " in *" config "*) cat ${JSON.stringify(path.join(tmp, "config.json"))};; esac\nexit 0\n`,
         { mode: 0o755 });
     const script = path.join(tmp, "scenario.ts");
     fs.writeFileSync(script, `
@@ -162,6 +162,259 @@ describe("stack-declared mounts", () => {
             write(malformed);
             expect(runScenario([base], scenario).error).toStartWith("[SECURITY] stack-mounts.yaml:");
         }
+    });
+});
+
+describe("project mounts", () => {
+    it("mounts existing folders read-only as volume subpaths, skips missing ones, and drops every mount when the key is absent", () => {
+        for (const dir of ["one", "two/nested"]) fs.mkdirSync(path.join(base, dir), { recursive: true });
+        fs.writeFileSync(path.join(base, "plain-file"), "x");
+        fs.symlinkSync(path.join(base, "deleted-project"), path.join(base, "dangling-link"));
+        const stackDir = path.join(tmp, "stack");
+        fs.mkdirSync(stackDir);
+        fs.writeFileSync(path.join(stackDir, "docker-compose.yml"), [
+            "services:",
+            "  agent:",
+            "    volumes:",
+            "      - type: volume",
+            "        source: mount_group_dir",
+            "        target: /workspace/group",
+            "  sidecar:",
+            "    image: busybox",
+            "",
+        ].join("\n"));
+        const generated = path.join(tmp, "state/project-mounts/proj.yml");
+        const projects = [
+            { name: "one", path: path.join(base, "one") },
+            { name: "gone", path: path.join(base, "deleted-project") },
+            { name: "file", path: path.join(base, "plain-file") },
+            { name: "dangling", path: path.join(base, "dangling-link") },
+            { name: "two", path: path.join(base, "two/nested") },
+        ];
+        const result = runScenario([base], `
+            const devices = new Map();
+            const docker = async (args) => {
+                if (args[1] === "create") devices.set(args.at(-1), args.find((a) => a.startsWith("device=")).slice(7));
+                return { status: 0, stderr: "", stdout: args[1] === "inspect"
+                    ? JSON.stringify([{ Driver: "local", Options: { type: "none", o: "bind", device: devices.get(args[2]) } }]) : "" };
+            };
+            const pin = (env) => pinSandboxMounts(env, "proj", ${JSON.stringify(stackDir)}, docker);
+            const first = await pin({ PROJECT_MOUNTS: ${JSON.stringify(JSON.stringify(projects))} });
+            const generated = fs.readFileSync(${JSON.stringify(generated)}, "utf8");
+            const absent = await pin({});
+            const emptied = await pin({ PROJECT_MOUNTS: "[]" });
+            return { first, generated, absent, existsAfterAbsent: fs.existsSync(${JSON.stringify(generated)}), emptied };`,
+        { CARAPA_BOX_STATE_DIR: path.join(tmp, "state") });
+        expect(result.first.skippedProjectMounts).toEqual(["gone", "file", "dangling"]);
+        expect(result.first.pins.map((pin: { key: string }) => pin.key)).toEqual(["PROJECT_MOUNT_one", "PROJECT_MOUNT_two"]);
+        expect(result.first.env.PROJECT_MOUNTS).toBeUndefined();
+        const model = parseYaml(result.generated);
+        const volumeName = Object.keys(model.volumes)[0];
+        expect(Object.keys(model.services)).toEqual(["agent"]);
+        expect(model.services.agent.volumes).toEqual([
+            { type: "volume", source: volumeName, target: "/workspace/projects/one", read_only: true, volume: { nocopy: true, subpath: "one" } },
+            { type: "volume", source: volumeName, target: "/workspace/projects/two", read_only: true, volume: { nocopy: true, subpath: "two/nested" } },
+        ]);
+        expect(model.volumes[volumeName]).toEqual({ external: true, name: volumeName });
+        expect(result.generated).not.toContain(base);
+        expect(result.absent.skippedProjectMounts).toEqual([]);
+        expect(result.existsAfterAbsent).toBe(false);
+        expect(result.emptied.pins).toEqual([]);
+    });
+});
+
+describe("linked project mounts", () => {
+    it("skips a folder replaced by a link inside the base (also on retry), pins its sibling, and makes strict pin and verify throw", () => {
+        for (const dir of ["happy", "sibling", "swapped"]) fs.mkdirSync(path.join(base, dir));
+        fs.symlinkSync(path.join(base, "sibling"), path.join(base, "child"));
+        const stackDir = path.join(tmp, "stack");
+        fs.mkdirSync(stackDir);
+        fs.writeFileSync(path.join(stackDir, "docker-compose.yml"), "services:\n  agent:\n    volumes:\n      - type: volume\n        source: mount_group_dir\n        target: /workspace/group\n");
+        const projects = [{ name: "happy", path: path.join(base, "happy") }, { name: "child", path: path.join(base, "child") }];
+        const result = runScenario([base], `
+            const devices = new Map();
+            const docker = async (args) => {
+                if (args[1] === "create") devices.set(args.at(-1), args.find((a) => a.startsWith("device=")).slice(7));
+                return { status: 0, stderr: "", stdout: args[1] === "inspect"
+                    ? JSON.stringify([{ Driver: "local", Options: { type: "none", o: "bind", device: devices.get(args[2]) } }]) : "" };
+            };
+            const pin = () => pinSandboxMounts({ PROJECT_MOUNTS: ${JSON.stringify(JSON.stringify(projects))} }, "proj", ${JSON.stringify(stackDir)}, docker);
+            const first = await pin();
+            const retry = await pin();
+            const message = async (run) => run().then(() => null, (error) => error.message);
+            const strict = await message(() => security.pinMountSource(${JSON.stringify(path.join(base, "child"))}, { refuseLinksInsideBase: true }));
+            const lenient = await security.pinMountSource(${JSON.stringify(path.join(base, "child"))});
+            fs.rmSync(${JSON.stringify(path.join(base, "swapped"))}, { recursive: true });
+            fs.symlinkSync(${JSON.stringify(path.join(base, "sibling"))}, ${JSON.stringify(path.join(base, "swapped"))});
+            const pins = [{ key: "PROJECT_MOUNT_x", value: ${JSON.stringify(path.join(base, "swapped"))}, base: ${JSON.stringify(base)}, subpath: "swapped" }];
+            const verified = await message(() => security.verifyPinnedMounts(pins));
+            const fixedKey = await message(() => security.verifyPinnedMounts([{ ...pins[0], key: "EXTRA_MOUNT_1" }]));
+            return { first, retry, strict, lenient, verified, fixedKey };`,
+        { CARAPA_BOX_STATE_DIR: path.join(tmp, "state") });
+        for (const run of [result.first, result.retry]) {
+            expect(run.skippedProjectMounts).toEqual(["child"]);
+            expect(run.pins.map((pin: { key: string }) => pin.key)).toEqual(["PROJECT_MOUNT_happy"]);
+        }
+        expect(result.strict).toStartWith("[SECURITY]");
+        expect(result.lenient.subpath).toBe("sibling");
+        expect(result.verified).toStartWith("[SECURITY] Mount PROJECT_MOUNT_x changed after validation");
+        // Other keys keep following links in the base: the swap is only caught by the subpath comparison.
+        expect(result.fixedKey).toContain(":swapped -> ");
+        expect(result.fixedKey).toContain(":sibling)");
+    });
+});
+
+describe("linked GROUP_DIR", () => {
+    it("is refused by pinSandboxMounts without creating a volume, and by verifyPinnedMounts when swapped after the pin", () => {
+        for (const dir of ["parent/child", "sibling"]) fs.mkdirSync(path.join(base, dir), { recursive: true });
+        const child = path.join(base, "parent/child");
+        const stackDir = path.join(tmp, "stack");
+        fs.mkdirSync(stackDir);
+        const result = runScenario([base], `${attempt}
+            const devices = new Map();
+            let creates = 0;
+            const docker = async (args) => {
+                if (args[1] === "create") { creates++; devices.set(args.at(-1), args.find((a) => a.startsWith("device=")).slice(7)); }
+                return { status: 0, stderr: "", stdout: args[1] === "inspect"
+                    ? JSON.stringify([{ Driver: "local", Options: { type: "none", o: "bind", device: devices.get(args[2]) } }]) : "" };
+            };
+            const pin = () => pinSandboxMounts({ GROUP_DIR: ${JSON.stringify(child)} }, "proj", ${JSON.stringify(stackDir)}, docker);
+            const { env, pins } = await pin();
+            fs.rmSync(${JSON.stringify(child)}, { recursive: true });
+            fs.symlinkSync(${JSON.stringify(path.join(base, "sibling"))}, ${JSON.stringify(child)});
+            const verified = await attempt(() => security.verifyPinnedMounts(pins));
+            const createsBefore = creates;
+            const pinned = await attempt(pin);
+            return { env, verified, pinned, created: creates - createsBefore };`);
+        expect(result.env.GROUP_DIR_SUBPATH).toBe("parent/child");
+        expect(result.verified.error).toStartWith("[SECURITY] Mount GROUP_DIR changed after validation: [SECURITY] Mount path blocked: GROUP_DIR");
+        expect(result.pinned.error).toStartWith("[SECURITY] Mount path blocked: GROUP_DIR");
+        expect(result.created).toBe(0);
+    });
+});
+
+describe("Box-owned data directory", () => {
+    it("lets only the group, IPC and project mount keys use CARAPA_DATA_DIR without an allowlist entry", () => {
+        const dataDir = path.join(tmp, "data-dir");
+        const groups = path.join(dataDir, "groups");
+        const ipc = path.join(dataDir, "data/ipc");
+        for (const dir of [path.join(groups, "own"), path.join(groups, "other"), ipc]) fs.mkdirSync(dir, { recursive: true });
+        const own = path.join(groups, "own");
+        const other = path.join(groups, "other");
+        // Group folders of projects placed on this box (@group/... references).
+        const hubGroups = path.join(tmp, "hub-groups");
+        fs.mkdirSync(path.join(hubGroups, "placed"), { recursive: true });
+        const stackDir = path.join(tmp, "stack");
+        fs.mkdirSync(stackDir);
+        fs.writeFileSync(path.join(stackDir, "docker-compose.yml"), "services:\n  agent:\n    volumes:\n      - type: volume\n        source: mount_group_dir\n        target: /workspace/group\n");
+        const result = runScenario([base], `${attempt}
+            const devices = new Map();
+            const docker = async (args) => {
+                if (args[1] === "create") devices.set(args.at(-1), args.find((a) => a.startsWith("device=")).slice(7));
+                return { status: 0, stderr: "", stdout: args[1] === "inspect"
+                    ? JSON.stringify([{ Driver: "local", Options: { type: "none", o: "bind", device: devices.get(args[2]) } }]) : "" };
+            };
+            const startEnv = {
+                GROUP_DIR: ${JSON.stringify(own)}, LOCAL_REPO: ${JSON.stringify(own)}, IPC_MOUNT: ${JSON.stringify(ipc)},
+                PROJECT_MOUNTS: ${JSON.stringify(JSON.stringify([{ name: "other", path: other }]))},
+            };
+            const validated = await security.validateMountPaths(startEnv);
+            const projects = (await security.validateProjectMounts(startEnv)).error;
+            const pinned = await pinSandboxMounts(startEnv, "proj", ${JSON.stringify(stackDir)}, docker);
+            const verified = await attempt(() => security.verifyPinnedMounts(pinned.pins));
+            const refused = {};
+            for (const env of [
+                { GROUP_DIR: ${JSON.stringify(own)}, LOCAL_REPO: ${JSON.stringify(other)} },
+                { EXTRA_MOUNT_1: ${JSON.stringify(other)} },
+                { AGENT_HOME: ${JSON.stringify(other)} },
+                { GROUP_DIR: ${JSON.stringify(groups)} },
+            ]) refused[Object.keys(env).at(-1)] = await security.validateMountPaths(env);
+            const wholeRoot = (await security.validateProjectMounts({ PROJECT_MOUNTS: ${JSON.stringify(JSON.stringify([{ name: "all", path: groups }]))} })).error;
+            const extraPin = await attempt(() => security.pinMountSource(${JSON.stringify(other)}));
+            const hub = {
+                group: await security.validateMountPaths({ GROUP_DIR: ${JSON.stringify(path.join(hubGroups, "placed"))} }),
+                extra: await security.validateMountPaths({ EXTRA_MOUNT_1: ${JSON.stringify(path.join(hubGroups, "placed"))} }),
+            };
+            return { validated, projects, pinned, verified, refused, wholeRoot, extraPin, hub };`,
+        { CARAPA_DATA_DIR: dataDir, IPC_MOUNT: "", CARAPA_BOX_GROUPS_ROOT: hubGroups, CARAPA_BOX_STATE_DIR: path.join(tmp, "state") });
+        expect(result.validated).toBeNull();
+        expect(result.projects).toBeNull();
+        expect(result.verified.error).toBeUndefined();
+        const byKey = Object.fromEntries(result.pinned.pins.map((pin: { key: string; base: string; subpath: string }) => [pin.key, pin]));
+        expect(byKey.GROUP_DIR).toMatchObject({ base: groups, subpath: "own" });
+        expect(byKey.LOCAL_REPO).toMatchObject({ base: groups, subpath: "own" });
+        expect(byKey.IPC_MOUNT).toMatchObject({ base: ipc, subpath: "proj" });
+        expect(byKey.PROJECT_MOUNT_other).toMatchObject({ base: groups, subpath: "other" });
+        // Project-settings keys stay allowlist-only, and no key mounts every group folder at once.
+        expect(result.refused.LOCAL_REPO).toStartWith(`[SECURITY] Mount path blocked: LOCAL_REPO="${other}" is not in the mount allowlist.`);
+        expect(result.refused.EXTRA_MOUNT_1).toStartWith("[SECURITY] Mount path blocked: EXTRA_MOUNT_1");
+        expect(result.refused.AGENT_HOME).toStartWith("[SECURITY] Mount path blocked: AGENT_HOME");
+        expect(result.refused.GROUP_DIR).toContain("is the groups directory itself");
+        expect(result.wholeRoot).toContain("is the groups directory itself");
+        expect(result.extraPin.error).toStartWith("[SECURITY] Mount path blocked:");
+        expect(result.hub.group).toBeNull();
+        expect(result.hub.extra).toStartWith("[SECURITY] Mount path blocked: EXTRA_MOUNT_1");
+    });
+
+    it("accepts a git localRepo inside the groups directory only as the workspace the sandbox already mounts", () => {
+        const dataDir = path.join(tmp, "data-dir");
+        for (const dir of ["own", "other"]) fs.mkdirSync(path.join(dataDir, "groups", dir), { recursive: true });
+        const own = path.join(dataDir, "groups/own");
+        const result = runScenario([base], `
+            const { mountedGroupWorkspace } = await import(${JSON.stringify(path.join(SRC, "tools/register.ts"))});
+            const { volume } = await security.pinMountSource(${JSON.stringify(own)}, { scopes: ["groups"] });
+            const mounted = async () => ({ path: volume, type: "volume", subpath: "own" });
+            return {
+                own: await mountedGroupWorkspace(${JSON.stringify(own)}, mounted),
+                other: await mountedGroupWorkspace(${JSON.stringify(path.join(dataDir, "groups/other"))}, mounted),
+                bind: await mountedGroupWorkspace(${JSON.stringify(own)}, async () => ({ path: ${JSON.stringify(own)}, type: "bind" })),
+                outside: await mountedGroupWorkspace(${JSON.stringify(path.join(tmp, "elsewhere"))}, mounted),
+                volume,
+            };`,
+        { CARAPA_DATA_DIR: dataDir, IPC_MOUNT: "" });
+        expect(result.own).toEqual({ path: result.volume, type: "volume", subpath: "own" });
+        expect(result.other).toBeUndefined();
+        expect(result.bind).toBeUndefined();
+        expect(result.outside).toBeUndefined();
+    });
+});
+
+describe("start after ingress was disabled", () => {
+    const withTarget = (target: string) => ({ services: { agent: { volumes: [{ type: "volume", source: "v", target }] } } });
+    const stale = (model: unknown, withProjectMounts: boolean) => {
+        const stackDir = path.join(tmp, "stack");
+        const ingressDir = path.join(tmp, "ingress");
+        const generated = path.join(tmp, "state/project-mounts/proj.yml");
+        fs.mkdirSync(stackDir);
+        fs.mkdirSync(path.join(ingressDir, "compose"), { recursive: true });
+        fs.mkdirSync(path.join(base, "one"));
+        fs.writeFileSync(path.join(stackDir, "docker-compose.yml"), "services: {}\n");
+        const migrated = path.join(ingressDir, "compose/proj.json");
+        fs.writeFileSync(migrated, JSON.stringify(model));
+        const pins = withProjectMounts ? [{ key: "PROJECT_MOUNT_one", value: path.join(base, "one"), base, subpath: "one" }] : [];
+        if (withProjectMounts) {
+            fs.mkdirSync(path.dirname(generated), { recursive: true });
+            fs.writeFileSync(generated, "services: {}\n");
+        }
+        const result = runScenario([base], `await client.startStack(${JSON.stringify(stackDir)}, "proj", {}, undefined, ${JSON.stringify(pins)}); return {};`,
+            { INGRESS_STATE_DIR: ingressDir, ENABLE_INGRESS_PROXY: "0", CARAPA_BOX_STATE_DIR: path.join(tmp, "state") });
+        return { migrated, generated, composeFile: result.dockerLog.split("\n").find((line: string) => line.startsWith("COMPOSE_FILE=")) ?? "" };
+    };
+
+    it("ignores a stale model that still holds project mounts when this start has none", () => {
+        const { migrated, composeFile } = stale(withTarget("/workspace/projects/old"), false);
+        expect(composeFile).not.toContain(migrated);
+    });
+
+    it("ignores a stale model without project mounts when this start has some, and loads the generated file", () => {
+        const { migrated, generated, composeFile } = stale(withTarget("/workspace/group"), true);
+        expect(composeFile).not.toContain(migrated);
+        expect(composeFile).toContain(generated);
+    });
+
+    it("keeps using a stale model when neither it nor this start has project mounts", () => {
+        const { migrated, composeFile } = stale(withTarget("/workspace/group"), false);
+        expect(composeFile).toContain(migrated);
     });
 });
 

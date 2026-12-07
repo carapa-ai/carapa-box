@@ -131,15 +131,56 @@ function parsePublishedPort(output: string): number | undefined {
     return undefined;
 }
 
+const SAFE_BRIDGE_HOST = /^(?:\[[0-9a-f:]+\]|[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*)$/;
+let warnedInvalidBridgeOrigin: string | undefined;
+
+function configuredAppBridgeOrigin(): string | undefined {
+    const raw = process.env.NGINX_PROXY_APP_BRIDGE_ORIGIN?.trim();
+    if (!raw) {
+        warnedInvalidBridgeOrigin = undefined;
+        return undefined;
+    }
+    const normalized = raw.endsWith("/") ? raw.slice(0, -1) : raw;
+    let parsed: URL | undefined;
+    try {
+        parsed = new URL(normalized);
+    } catch {
+        // Handled below as an invalid origin.
+    }
+    if (
+        parsed &&
+        (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+        normalized === parsed.origin &&
+        SAFE_BRIDGE_HOST.test(parsed.hostname)
+    ) {
+        warnedInvalidBridgeOrigin = undefined;
+        return parsed.origin;
+    }
+    if (warnedInvalidBridgeOrigin !== raw) {
+        warnedInvalidBridgeOrigin = raw;
+        logger.warn(
+            "Ignoring invalid NGINX_PROXY_APP_BRIDGE_ORIGIN; expected an http(s) origin without path, query, hash, or credentials",
+        );
+    }
+    return undefined;
+}
+
 export function renderRoute(hostnames: string[], port: number, upstreamHost = 'host.docker.internal'): string {
     if (!/^[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?$/.test(upstreamHost)) {
         throw new Error('Invalid nginx proxy upstream host');
     }
     const uniqueHostnames = [...new Set(hostnames)];
+    const bridgeOrigin = configuredAppBridgeOrigin();
+    const bridgeDirectives = bridgeOrigin
+        ? `\n        proxy_set_header Accept-Encoding "";\n        sub_filter '</body>' '<script src="${bridgeOrigin}/app-bridge.js"></script></body>';\n        sub_filter_once on;`
+        : "";
     return `server {
     listen 80;
     listen 443 ssl;
     server_name ${uniqueHostnames.join(" ")};
+
+    # nginx defaults to 1 MB, which rejects ordinary uploads before the app sees them.
+    client_max_body_size 50M;
 
     location / {
         proxy_pass http://${upstreamHost}:${port};
@@ -149,7 +190,7 @@ export function renderRoute(hostnames: string[], port: number, upstreamHost = 'h
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
+        proxy_set_header Connection "upgrade";${bridgeDirectives}
     }
 }
 `;
@@ -282,6 +323,7 @@ async function atomicWriteRoute(destination: string, content: string): Promise<v
 }
 
 const routeTails = new Map<string, Promise<unknown>>();
+const routeDirTails = new Map<string, Promise<unknown>>();
 
 /** Serialize operations per project; failures do not poison the chain. */
 function serializeRoute<T>(projectName: string, operation: () => Promise<T>): Promise<T> {
@@ -291,6 +333,19 @@ function serializeRoute<T>(projectName: string, operation: () => Promise<T>): Pr
     routeTails.set(projectName, tail);
     void tail.then(() => {
         if (routeTails.get(projectName) === tail) routeTails.delete(projectName);
+    });
+    return current;
+}
+
+/** Serialize route-directory scans, evictions, writes, and reloads across projects and app routes. */
+function serializeRoutesDir<T>(dir: string, operation: () => Promise<T>): Promise<T> {
+    const key = path.resolve(dir);
+    const previous = routeDirTails.get(key) ?? Promise.resolve();
+    const current = previous.then(operation, operation);
+    const tail = current.catch(() => undefined);
+    routeDirTails.set(key, tail);
+    void tail.then(() => {
+        if (routeDirTails.get(key) === tail) routeDirTails.delete(key);
     });
     return current;
 }
@@ -474,56 +529,60 @@ async function registerNginxProxyRouteUnlocked(
         }
         resolvedExtraRoutes.push({ ...route, publishedPort });
     }
-    const claims = await findForeignHostnameClaims(
-        path.dirname(destination),
-        path.basename(destination),
-        projectName,
-        domains,
-    );
-    const dropForeign = (names: string[]): string[] => names.filter((hostname) => {
-        const key = hostname.toLowerCase();
-        const owner = claims.primary.get(key) ?? claims.alias.get(key);
-        if (!owner) return true;
-        logger.warn(
-            { projectName, hostname, owner },
-            "Dropped nginx hostname already claimed by another project route",
+    const changed = await serializeRoutesDir(path.dirname(destination), async () => {
+        const claims = await findForeignHostnameClaims(
+            path.dirname(destination),
+            path.basename(destination),
+            projectName,
+            domains,
         );
-        return false;
-    });
-    const primaryAliases = dropForeign(config.primaryAliases);
-    const extraRoutes = resolvedExtraRoutes
-        .map((route) => ({ route, names: dropForeign([route.hostname, ...route.aliases]) }))
-        .filter(({ names }) => names.length > 0);
-    const rendered = [
-        "# Generated by CarapaBox. Manual changes will be overwritten.\n",
-        renderRoute([...hostnames, ...primaryAliases], mainPort, upstreamHost),
-        ...extraRoutes.map(({ route, names }) => renderRoute(names, route.publishedPort, upstreamHost)),
-    ].join("");
-    const previous = await fileExists(destination) ? await fsp.readFile(destination, "utf8") : undefined;
-    const evicted = await evictSquattingAppRoutes(
-        path.dirname(destination),
-        [
-            ...hostnames,
-            ...primaryAliases,
-            ...extraRoutes.flatMap(({ names }) => names),
-        ],
-        projectName,
-    );
-    // Background reconciliation also handles already-running stacks. Avoid
-    // nginx validation/reloads when their configuration has not changed.
-    if (previous === rendered && evicted.length === 0) return url;
+        const dropForeign = (names: string[]): string[] => names.filter((hostname) => {
+            const key = hostname.toLowerCase();
+            const owner = claims.primary.get(key) ?? claims.alias.get(key);
+            if (!owner) return true;
+            logger.warn(
+                { projectName, hostname, owner },
+                "Dropped nginx hostname already claimed by another project route",
+            );
+            return false;
+        });
+        const primaryAliases = dropForeign(config.primaryAliases);
+        const extraRoutes = resolvedExtraRoutes
+            .map((route) => ({ route, names: dropForeign([route.hostname, ...route.aliases]) }))
+            .filter(({ names }) => names.length > 0);
+        const rendered = [
+            "# Generated by CarapaBox. Manual changes will be overwritten.\n",
+            renderRoute([...hostnames, ...primaryAliases], mainPort, upstreamHost),
+            ...extraRoutes.map(({ route, names }) => renderRoute(names, route.publishedPort, upstreamHost)),
+        ].join("");
+        const previous = await fileExists(destination) ? await fsp.readFile(destination, "utf8") : undefined;
+        const evicted = await evictSquattingAppRoutes(
+            path.dirname(destination),
+            [
+                ...hostnames,
+                ...primaryAliases,
+                ...extraRoutes.flatMap(({ names }) => names),
+            ],
+            projectName,
+        );
+        // Background reconciliation also handles already-running stacks. Avoid
+        // nginx validation/reloads when their configuration has not changed.
+        if (previous === rendered && evicted.length === 0) return false;
 
-    try {
-        await fsp.mkdir(path.dirname(destination), { recursive: true });
-        if (previous !== rendered) await atomicWriteRoute(destination, rendered);
-        await reload();
-    } catch (error) {
-        if (previous === undefined) await fsp.rm(destination, { force: true });
-        else await fsp.writeFile(destination, previous, { mode: 0o644 });
-        for (const file of evicted) await fsp.writeFile(file.path, file.content, { mode: 0o644 });
-        await reload().catch(() => undefined);
-        throw error;
-    }
+        try {
+            await fsp.mkdir(path.dirname(destination), { recursive: true });
+            if (previous !== rendered) await atomicWriteRoute(destination, rendered);
+            await reload();
+        } catch (error) {
+            if (previous === undefined) await fsp.rm(destination, { force: true });
+            else await fsp.writeFile(destination, previous, { mode: 0o644 });
+            for (const file of evicted) await fsp.writeFile(file.path, file.content, { mode: 0o644 });
+            await reload().catch(() => undefined);
+            throw error;
+        }
+        return true;
+    });
+    if (!changed) return url;
 
     logger.info(
         {
@@ -553,17 +612,21 @@ async function unregisterNginxProxyRouteUnlocked(
 ): Promise<void> {
     const destination = routePath(projectName);
     if (!destination) return;
-    if (!await fileExists(destination)) return;
+    const removed = await serializeRoutesDir(path.dirname(destination), async () => {
+        if (!await fileExists(destination)) return false;
 
-    const previous = await fsp.readFile(destination, "utf8");
-    await fsp.rm(destination);
-    try {
-        await reload();
-    } catch (error) {
-        await fsp.writeFile(destination, previous, { mode: 0o644 });
-        await reload().catch(() => undefined);
-        throw error;
-    }
+        const previous = await fsp.readFile(destination, "utf8");
+        await fsp.rm(destination);
+        try {
+            await reload();
+        } catch (error) {
+            await fsp.writeFile(destination, previous, { mode: 0o644 });
+            await reload().catch(() => undefined);
+            throw error;
+        }
+        return true;
+    });
+    if (!removed) return;
     const projectAliasesFile = aliasesPath(projectName);
     if (projectAliasesFile) await fsp.rm(projectAliasesFile, { force: true });
     logger.info({ projectName }, "Removed nginx proxy route");
@@ -572,6 +635,28 @@ async function unregisterNginxProxyRouteUnlocked(
 function appRouteIdentity(project: string, id: string): string {
     if (!/^[a-z0-9][a-z0-9_-]*$/.test(project) || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(id)) throw new Error('Invalid app route identity');
     return createHash("sha256").update(JSON.stringify([project, id])).digest("hex");
+}
+
+async function hostnameAssignedToOtherRoute(
+    dir: string,
+    destination: string,
+    normalized: string,
+): Promise<boolean> {
+    const names = await fsp.readdir(dir).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return [];
+        throw error;
+    });
+    for (const name of names) {
+        const other = path.join(dir, name);
+        if (!name.endsWith('.conf') || other === destination) continue;
+        const content = await fsp.readFile(other, 'utf8');
+        if ([...content.matchAll(/server_name\s+([^;]+);/g)].some(
+            (match) => match[1].trim().split(/\s+/).some((entry) => entry.toLowerCase() === normalized),
+        )) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /**
@@ -592,15 +677,8 @@ export async function checkAppNginxHostname(project: string, id: string, hostnam
         if (label && !label.includes('.') && label !== ownLabel && !own.has(normalized)) throw new Error('Hostname is reserved for a project default hostname');
     }
     const destination = appRoutePath(dir, identity);
-    const names = await fsp.readdir(dir).catch((error: NodeJS.ErrnoException) => {
-        if (error.code === 'ENOENT') return [];
-        throw error;
-    });
-    for (const name of names) {
-        const other = path.join(dir, name);
-        if (!name.endsWith('.conf') || other === destination) continue;
-        const content = await fsp.readFile(other, 'utf8');
-        if ([...content.matchAll(/server_name\s+([^;]+);/g)].some(match => match[1].split(/\s+/).includes(normalized))) throw new Error('Hostname is already assigned to another route');
+    if (await hostnameAssignedToOtherRoute(dir, destination, normalized)) {
+        throw new Error('Hostname is already assigned to another route');
     }
     return normalized;
 }
@@ -613,23 +691,16 @@ export async function appNginxRoutePresent(project: string, id: string): Promise
     return fileExists(appRoutePath(dir, identity));
 }
 
-/** One controller-owned app route, independent of a stack nginx service. */
-export async function setAppNginxRoute(project: string, id: string, target?: { hostname: string; port: number; ownHostnames?: string[] }, reload = validateAndReloadNginx): Promise<void> {
-    const identity = appRouteIdentity(project, id);
-    const dir = routesDir();
-    if (!dir) { if (target) throw new Error('Nginx proxy integration is not configured'); return; }
-    const destination = appRoutePath(dir, identity);
-    const previous = await fileExists(destination) ? await fsp.readFile(destination, 'utf8') : undefined;
-    if (!target) {
-        if (previous !== undefined) await fsp.rm(destination);
-        // Retry reload even when a previous failed disable already removed the file.
-        await reload();
-        return;
-    }
-    if (!Number.isInteger(target.port) || target.port < 1024 || target.port > 65535) throw new Error('Invalid app ingress port');
-    const hostname = await checkAppNginxHostname(project, id, target.hostname, target.ownHostnames);
+async function writeAppNginxRoute(
+    dir: string,
+    destination: string,
+    previous: string | undefined,
+    hostname: string,
+    port: number,
+    reload: () => Promise<void>,
+): Promise<void> {
     await fsp.mkdir(dir, { recursive: true });
-    const rendered = '# Generated app route by CarapaBox. Do not edit.\n' + renderRoute([hostname], target.port, process.env.NGINX_PROXY_INGRESS_HOST?.trim() || 'host.docker.internal');
+    const rendered = '# Generated app route by CarapaBox. Do not edit.\n' + renderRoute([hostname], port, process.env.NGINX_PROXY_INGRESS_HOST?.trim() || 'host.docker.internal');
     if (rendered === previous) return;
     await atomicWriteRoute(destination, rendered);
     try { await reload(); }
@@ -639,4 +710,42 @@ export async function setAppNginxRoute(project: string, id: string, target?: { h
         await reload().catch(() => {});
         throw error;
     }
+}
+
+/** One controller-owned app route, independent of a stack nginx service. */
+export async function setAppNginxRoute(project: string, id: string, target?: { hostname: string; port: number; ownHostnames?: string[] }, reload = validateAndReloadNginx): Promise<void> {
+    const identity = appRouteIdentity(project, id);
+    const dir = routesDir();
+    if (!dir) { if (target) throw new Error('Nginx proxy integration is not configured'); return; }
+    if (target && (!Number.isInteger(target.port) || target.port < 1024 || target.port > 65535)) {
+        throw new Error('Invalid app ingress port');
+    }
+    const destination = appRoutePath(dir, identity);
+    await serializeRoutesDir(dir, async () => {
+        const previous = await fileExists(destination) ? await fsp.readFile(destination, 'utf8') : undefined;
+        if (!target) {
+            if (previous !== undefined) await fsp.rm(destination);
+            // Retry reload even when a previous failed disable already removed the file.
+            await reload();
+            return;
+        }
+        const hostname = await checkAppNginxHostname(project, id, target.hostname, target.ownHostnames);
+        await writeAppNginxRoute(dir, destination, previous, hostname, target.port, reload);
+    });
+}
+
+/** Re-render an already-approved app route from stored state without repeating hostname policy checks. */
+export async function refreshAppNginxRoute(project: string, id: string, target: { hostname: string; port: number }, reload = validateAndReloadNginx): Promise<void> {
+    const identity = appRouteIdentity(project, id);
+    const dir = routesDir();
+    if (!dir) return;
+    if (!Number.isInteger(target.port) || target.port < 1024 || target.port > 65535) throw new Error('Invalid app ingress port');
+    const [hostname] = validateAliases([target.hostname], 'app publication', 'hostname');
+    const destination = appRoutePath(dir, identity);
+    await serializeRoutesDir(dir, async () => {
+        const previous = await fileExists(destination) ? await fsp.readFile(destination, 'utf8') : undefined;
+        // Do not resurrect a route that another project evicted.
+        if (previous === undefined && await hostnameAssignedToOtherRoute(dir, destination, hostname)) return;
+        await writeAppNginxRoute(dir, destination, previous, hostname, target.port, reload);
+    });
 }

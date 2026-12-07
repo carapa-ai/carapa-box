@@ -15,7 +15,7 @@ export const INGRESS_CONTAINER = 'carapa-box-ingress';
 const identifier = /^[a-z0-9][a-z0-9_-]*$/;
 export const ingressEnabled = () => /^(1|true)$/i.test(process.env.ENABLE_INGRESS_PROXY ?? '');
 export const ingressDirectory = () => path.resolve(process.env.INGRESS_STATE_DIR || process.env.INGRESS_STATE_HOST_DIR || 'generated/ingress');
-export const isValidIngressIdentifier = (value: string): boolean => identifier.test(value);
+export const isValidIngressIdentifier = (value: string): boolean => typeof value === 'string' && identifier.test(value);
 
 export interface IngressIntent {
     project: string; service: string; targetPort: number; kind: 'http' | 'ssh'; listenPort: number;
@@ -69,24 +69,94 @@ export async function atomicJson(destination: string, value: unknown, mode = 0o6
     } finally { await fs.rm(temporary, { force: true }); }
 }
 
-function checkIntent(intent: IngressIntent) {
-    if (!isValidIngressIdentifier(intent.project) || !isValidIngressIdentifier(intent.service) || !Number.isInteger(intent.targetPort) || intent.targetPort < 1 || intent.targetPort > 65535 ||
-        !['http', 'ssh'].includes(intent.kind) || (intent.kind === 'ssh' && intent.targetPort !== 2222)) throw new Error('Invalid ingress target');
+function isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function checkIntent(intent: unknown): string {
+    if (!isRecord(intent) ||
+        typeof intent.project !== 'string' || !isValidIngressIdentifier(intent.project) ||
+        typeof intent.service !== 'string' || !isValidIngressIdentifier(intent.service) ||
+        typeof intent.targetPort !== 'number' || !Number.isInteger(intent.targetPort) || intent.targetPort < 1 || intent.targetPort > 65535 ||
+        (intent.kind !== 'http' && intent.kind !== 'ssh') ||
+        (intent.kind === 'ssh' && intent.targetPort !== 2222)) throw new Error('Invalid ingress target');
     return `${intent.project}/${intent.service}/${intent.targetPort}/${intent.kind}`;
 }
 
-/** Every reservation on disk, even ones outside the configured range. */
-async function readReservations(directory: string): Promise<Map<string, IngressIntent>> {
-    let names: string[];
-    try { names = await fs.readdir(directory); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return new Map(); throw error; }
-    return new Map(await Promise.all(names
-        .filter(name => /^\d+\.json$/.test(name))
-        .map(async file => [file, JSON.parse(await fs.readFile(path.join(directory, file), 'utf8')) as IngressIntent] as const)));
+interface DamagedReservation { file: string; contentHash: string; reason: string; }
+interface Reservations { valid: Map<string, IngressIntent>; damaged: DamagedReservation[]; }
+
+const reportedDamagedReservations = new Map<string, string>();
+
+function parseReservation(file: string, raw: string): { ok: true; intent: IngressIntent } | { ok: false; reason: string } {
+    let parsed: unknown;
+    try { parsed = JSON.parse(raw); }
+    catch (error) { return { ok: false, reason: error instanceof Error ? error.message : String(error) }; }
+    try { checkIntent(parsed); }
+    catch (error) { return { ok: false, reason: error instanceof Error ? error.message : String(error) }; }
+    if (!isRecord(parsed) || typeof parsed.listenPort !== 'number' || !Number.isInteger(parsed.listenPort) || `${parsed.listenPort}.json` !== file) {
+        return { ok: false, reason: 'Damaged ingress port reservation' };
+    }
+    return {
+        ok: true,
+        intent: {
+            project: parsed.project as string,
+            service: parsed.service as string,
+            targetPort: parsed.targetPort as number,
+            kind: parsed.kind as 'http' | 'ssh',
+            listenPort: parsed.listenPort,
+        },
+    };
 }
 
-function findReservation(reservations: Map<string, IngressIntent>, key: string, first: number, last: number): number | undefined {
-    for (const old of reservations.values()) {
+/** Every reservation on disk, even ones outside the configured range.
+ * Damaged files are returned separately so they stay reserved without breaking other projects. */
+async function readReservations(directory: string): Promise<Reservations> {
+    let names: string[];
+    try { names = await fs.readdir(directory); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { valid: new Map(), damaged: [] }; throw error; }
+    const entries = await Promise.all(names
+        .filter(name => /^\d+\.json$/.test(name))
+        .sort()
+        .map(async file => ({ file, raw: await fs.readFile(path.join(directory, file), 'utf8') })));
+    const valid = new Map<string, IngressIntent>();
+    const damaged: DamagedReservation[] = [];
+    for (const { file, raw } of entries) {
+        const parsed = parseReservation(file, raw);
+        if (parsed.ok) valid.set(file, parsed.intent);
+        else damaged.push({ file, contentHash: createHash('sha256').update(raw).digest('hex'), reason: parsed.reason });
+    }
+    return { valid, damaged };
+}
+
+function logDamagedReservations(portsDirectory: string, damaged: DamagedReservation[]): void {
+    const resolved = path.resolve(portsDirectory);
+    const prefix = `${resolved}${path.sep}`;
+    const active = new Set<string>();
+    for (const entry of damaged) {
+        const key = path.join(resolved, entry.file);
+        active.add(key);
+        if (reportedDamagedReservations.get(key) === entry.contentHash) continue;
+        reportedDamagedReservations.set(key, entry.contentHash);
+        logger.warn({ file: entry.file, reason: entry.reason }, `Skipping damaged ingress port reservation ${entry.file}`);
+    }
+    for (const key of reportedDamagedReservations.keys()) {
+        if (key.startsWith(prefix) && !active.has(key)) reportedDamagedReservations.delete(key);
+    }
+}
+
+async function writeSyncedFile(filePath: string, content: string, mode: number): Promise<void> {
+    const fd = await fs.open(filePath, 'wx', mode);
+    try {
+        await fd.writeFile(content, 'utf8');
+        await fd.sync();
+    } finally {
+        await fd.close();
+    }
+}
+
+function findReservation(reservations: Reservations, key: string, first: number, last: number): number | undefined {
+    for (const old of reservations.valid.values()) {
         if (checkIntent(old) === key) {
             if (old.listenPort < first || old.listenPort > last) throw new Error('Ingress port range excludes an existing reservation');
             return old.listenPort;
@@ -106,19 +176,27 @@ export async function reserveIngressPort(target: Omit<IngressIntent, 'listenPort
     const reservations = await readReservations(directory);
     const existing = findReservation(reservations, key, first, last);
     if (existing !== undefined) return existing;
+    const damagedFiles = new Set(reservations.damaged.map(entry => entry.file));
     for (let i = 0; i < count; i++) {
         const listenPort = first + (offset + i) % count;
-        const destination = path.join(directory, `${listenPort}.json`);
+        const file = `${listenPort}.json`;
+        const destination = path.join(directory, file);
         const temporary = `${destination}.${randomUUID()}.tmp`;
-        await fs.writeFile(temporary, JSON.stringify({ ...target, listenPort }), { mode: 0o600, flag: 'wx' });
         try {
-            await fs.link(temporary, destination);
-            return listenPort;
-        } catch (error: any) {
-            if (error.code !== 'EEXIST') throw error;
-            const old = reservations.get(`${listenPort}.json`)
-                ?? JSON.parse(await fs.readFile(destination, 'utf8')) as IngressIntent;
-            if (checkIntent(old) === key) return old.listenPort;
+            await writeSyncedFile(temporary, JSON.stringify({ ...target, listenPort }), 0o600);
+            try {
+                await fs.link(temporary, destination);
+                return listenPort;
+            } catch (error) {
+                if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+                const cached = reservations.valid.get(file);
+                if (cached) {
+                    if (checkIntent(cached) === key) return cached.listenPort;
+                } else if (!damagedFiles.has(file)) {
+                    const parsed = parseReservation(file, await fs.readFile(destination, 'utf8'));
+                    if (parsed.ok && checkIntent(parsed.intent) === key) return parsed.intent.listenPort;
+                }
+            }
         } finally { await fs.rm(temporary, { force: true }); }
     }
     throw new Error('Ingress port range exhausted; existing reservations are never reassigned');
@@ -211,15 +289,13 @@ export async function reconcileIngress(deps = defaults()) {
     await fs.mkdir(runtime, { recursive: true, mode: 0o755 });
     let snapshot: any = { version: 1, revision: randomUUID(), expiresAt: Date.now() + 45_000, denyCidrs: [], routes: [] };
     try {
-        const files = await fs.readdir(path.join(deps.directory, 'ports')).catch((error: any) => { if (error.code === 'ENOENT') return []; throw error; });
-        const intents = (await Promise.all(files
-            .filter(name => /^\d+\.json$/.test(name))
-            .map(async file => {
-                const intent = JSON.parse(await fs.readFile(path.join(deps.directory, 'ports', file), 'utf8'));
-                checkIntent(intent);
-                if (intent.listenPort !== Number(file.slice(0, -5))) throw new Error('Damaged ingress port reservation');
-                return (await flag(path.join(deps.directory, 'projects', `${intent.project}.json`), 'active')) ? intent : undefined;
-            }))).filter((intent): intent is IngressIntent => intent !== undefined);
+        const portsDirectory = path.join(deps.directory, 'ports');
+        const reservations = await readReservations(portsDirectory);
+        logDamagedReservations(portsDirectory, reservations.damaged);
+        if (reservations.damaged.length) snapshot.damaged = reservations.damaged.map(entry => entry.file);
+        const intents = (await Promise.all([...reservations.valid.values()].map(async intent =>
+            (await flag(path.join(deps.directory, 'projects', `${intent.project}.json`), 'active')) ? intent : undefined
+        ))).filter((intent): intent is IngressIntent => intent !== undefined);
         const [ingress] = await dockerJson(['inspect', INGRESS_CONTAINER], deps);
         if (!ingress?.State?.Running || ingress.NetworkSettings?.Networks?.carapa_ingress_edge?.IPAddress !== settings.edgeIp ||
             ingress.HostConfig?.Sysctls?.['net.ipv4.ip_forward'] !== '0' ||

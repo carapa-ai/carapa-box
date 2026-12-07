@@ -2,7 +2,7 @@ import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, 
 import { createHash, randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { carapaMailMcpServers, type HttpMcpServer } from './carapa-mail';
+import { RELAY_MCP_CLAUDE_TIMEOUT_MS, relayMcpServers, type HttpMcpServer } from './carapa-mail';
 import type { RunContext } from './contracts';
 import { ClaudeRunV1Adapter } from './claude-v1';
 import { claudeTurnCost } from './claude-cost';
@@ -69,7 +69,7 @@ export function claudeLaunch(context: RunContext, sessionId = '', mcpServers: Ht
   // `=` argument: the flag is variadic and would take a following value as a file.
   if (mcpServers.length) {
     command.push(`--mcp-config=${JSON.stringify({
-      mcpServers: Object.fromEntries(mcpServers.map(({ name, url }) => [name, { type: 'http', url }])),
+      mcpServers: Object.fromEntries(mcpServers.map(({ name, url }) => [name, { type: 'http', url, timeout: RELAY_MCP_CLAUDE_TIMEOUT_MS }])),
     })}`);
   }
   return { command, env };
@@ -173,6 +173,52 @@ const BACKGROUND_TURN_GRACE_MS = 20_000;
 // abandoned: a task that can never finish (a wait loop that matches itself) would otherwise
 // hold the run until the turn timeout. Override with CARAPA_BACKGROUND_IDLE_LIMIT_SECONDS.
 const BACKGROUND_IDLE_LIMIT_SECONDS = 1_800;
+// Long before that limit, a run that has only waited on background tasks this long, with the
+// sandbox CPU idle, gets one reminder: the usual cause is a watcher (`tail -f`, a wait loop)
+// that outlived the work it watched. Override with CARAPA_BACKGROUND_NUDGE_SECONDS; 0 disables.
+const BACKGROUND_NUDGE_SECONDS = 300;
+// Average sandbox CPU, in cores, below which the quiet period counts as idle.
+const BACKGROUND_NUDGE_MAX_CORES = 0.25;
+
+/** Cumulative CPU time of the sandbox's cgroup, in microseconds; null when it cannot be read. */
+function sandboxCpuUsec(path: string): number | null {
+  const match = /^usage_usec (\d+)$/m.exec(readText(path));
+  return match ? Number(match[1]) : null;
+}
+
+/** Samples the sandbox's CPU time while a run waits, to tell an idle wait from one still working. */
+function createCpuIdleMeter(path: string, windowMs: number, maxCores: number) {
+  const intervalMs = Math.min(5_000, Math.max(10, windowMs / 4));
+  const samples: Array<{ at: number; usec: number }> = [];
+  let lastTick = 0;
+  return {
+    /** Takes a sample when one is due; false between samples, so callers check idle() only then. */
+    sample(now = Date.now()): boolean {
+      if (now - lastTick < intervalMs) return false;
+      lastTick = now;
+      const usec = sandboxCpuUsec(path);
+      if (usec !== null) samples.push({ at: now, usec });
+      while (samples.length > 1 && now - samples[1].at >= windowMs) samples.shift();
+      return true;
+    },
+    /** True when the sandbox averaged under the core limit over the last window; also when CPU
+     * time cannot be read, so the reminder then depends on the quiet period alone. */
+    idle(now = Date.now()): boolean {
+      const usec = sandboxCpuUsec(path);
+      if (usec === null) return true;
+      const base = samples.find(entry => now - entry.at >= windowMs * 0.9);
+      if (!base) return false;
+      return (usec - base.usec) / ((now - base.at) * 1_000) < maxCores;
+    },
+  };
+}
+
+function backgroundNudge(minutes: number, waiting: string): string {
+  return `[Carapa runtime] For ${minutes} minutes this run has only been waiting on background tasks (${waiting}), `
+    + 'with no new output and the sandbox CPU idle. A watcher such as `tail -f` or an `until ...; sleep` loop never ends '
+    + 'on its own, so check now: if the work they wait for has finished, stop those tasks, read the results and finish '
+    + 'with your report. If something is still running, say what it is and keep waiting.';
+}
 
 /**
  * The user's raw slash command (`user-command.txt`), when Board wrote one and its name is
@@ -268,7 +314,7 @@ export async function runClaudeHarness(context: RunContext): Promise<number> {
     const writer = createRunV1Writer(context, 'claude');
     adapter = new ClaudeRunV1Adapter(writer, context.args.model.trim(), Boolean(sessionId),
       context.args.chatMode === 'plan' ? createPlanRenderer(context.args) : undefined);
-    const mcpServers = await carapaMailMcpServers();
+    const mcpServers = await relayMcpServers();
     const identity = launchIdentity(context, mcpServers);
     let owner = daemonIdentity(input);
     const restart = context.args.forkSession === '1' || (context.args.sessionId && context.args.sessionId !== savedSession)
@@ -397,6 +443,10 @@ export async function runClaudeHarness(context: RunContext): Promise<number> {
     };
     const deadline = Date.now() + Math.max(1, Number(context.env.CARAPA_PERSIST_TURN_TIMEOUT || 9_800)) * 1_000;
     const backgroundIdleLimitMs = Math.max(0.1, Number(context.env.CARAPA_BACKGROUND_IDLE_LIMIT_SECONDS || BACKGROUND_IDLE_LIMIT_SECONDS)) * 1_000;
+    const nudgeSetting = Number(context.env.CARAPA_BACKGROUND_NUDGE_SECONDS ?? BACKGROUND_NUDGE_SECONDS);
+    const backgroundNudgeMs = Number.isFinite(nudgeSetting) && nudgeSetting > 0 ? nudgeSetting * 1_000 : 0;
+    const cpuMeter = createCpuIdleMeter(context.env.CARAPA_CGROUP_CPU_STAT || '/sys/fs/cgroup/cpu.stat', backgroundNudgeMs, BACKGROUND_NUDGE_MAX_CORES);
+    let nudged = false;
     let completed = false;
     let firstOutput = false;
     let resultCount = 0;
@@ -539,6 +589,19 @@ export async function runClaudeHarness(context: RunContext): Promise<number> {
             `managed Claude: abandoned background tasks after ${backgroundIdleLimitMs / 1_000}s without activity: ${waiting}\n`);
           abandonedBackground = true;
           completed = true;
+        } else if (background.size && backgroundNudgeMs && !nudged) {
+          const quietMs = Date.now() - Math.max(lastCliMessageAt, backgroundChangedAt);
+          if (cpuMeter.sample() && quietMs > backgroundNudgeMs && cpuMeter.idle()) {
+            nudged = true;
+            const waiting = [...background.values()].map(task => task.description).join('; ');
+            appendFileSync(join(context.runDir, 'agent-stderr.log'),
+              `managed Claude: reminded the agent after ${Math.round(quietMs / 1_000)}s of idle waiting on background tasks: ${waiting}\n`);
+            // Its turn and result run like a notification turn; the wait then goes on as before.
+            sendProtocol(input, {
+              type: 'user', uuid: randomUUID(), session_id: readText(join(sessionDir, 'session_id')), parent_tool_use_id: null,
+              message: { role: 'user', content: backgroundNudge(Math.max(1, Math.round(quietMs / 60_000)), waiting) },
+            });
+          }
         }
       }
       for (const control of pending.values()) if (Date.now() >= control.deadline) throw new Error('Claude interruption acknowledgement timed out');

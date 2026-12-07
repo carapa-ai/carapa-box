@@ -11,8 +11,9 @@ import { registerNginxProxyRoute, unregisterNginxProxyRoute } from "../nginx-pro
 import { INSTANCE_PROXIES, connectInstanceProxies, reconnectInstanceProxies, readNetworkReservation, reserveInstanceNetwork } from "./network-reservations.js";
 import { ingressEnabled, INGRESS_CONTAINER, isValidIngressIdentifier, setIngressProjectActive } from '../ingress.js';
 import { ingressComposePath, prepareIngressCompose } from './ingress.js';
+import { projectMountsComposePath } from '../project-mounts.js';
 import { boundedStatusReader } from './status-reader.js';
-import { containsPath, isInsideAllowlistBase, verifyPinnedMounts, type MountPin } from "../security.js";
+import { containsPath, isInsideAllowlistBase, PROJECT_MOUNTS_ROOT, verifyPinnedMounts, type MountPin } from "../security.js";
 
 /**
  * Map a container-local path to the corresponding host path.
@@ -97,6 +98,8 @@ export async function execCompose(
         env?: Record<string, string>;
         onLog?: (message: string) => void;
         signal?: AbortSignal;
+        /** Use the stack's own files even when a migrated ingress model exists (it would be stale). */
+        ignoreMigrated?: boolean;
     }
 ): Promise<ComposeResult> {
     // Add project name if specified
@@ -120,21 +123,23 @@ export async function execCompose(
     const overridePath = options?.projectName
         ? path.join(stackDir, `docker-compose.override.${options.projectName}.yml`)
         : undefined;
-    const migratedPath = options?.projectName && args[0] !== 'config' && isValidIngressIdentifier(options.projectName)
+    const migratedPath = options?.projectName && args[0] !== 'config' && !options.ignoreMigrated && isValidIngressIdentifier(options.projectName)
         ? ingressComposePath(options.projectName)
         : undefined;
-    const [overrideExists, migratedExists, stackDirExists] = await Promise.all([
+    const projectMountsPath = options?.projectName ? projectMountsComposePath(options.projectName) : undefined;
+    const [overrideExists, projectMountsExist, migratedExists, stackDirExists] = await Promise.all([
         overridePath ? fileExists(overridePath) : false,
+        projectMountsPath ? fileExists(projectMountsPath) : false,
         migratedPath ? fileExists(migratedPath) : false,
         fileExists(stackDir),
     ]);
 
-    // If a project-specific override file exists, use it via COMPOSE_FILE
-    if (options?.projectName && overrideExists) {
-        const overrideFile = `docker-compose.override.${options.projectName}.yml`;
-        const baseFile = env.COMPOSE_FILE || "docker-compose.yml";
-        env.COMPOSE_FILE = `${baseFile}:${overrideFile}`;
-    }
+    // If a project-specific override file exists, use it via COMPOSE_FILE.
+    // The generated project mounts (sandbox_start PROJECT_MOUNTS) come last.
+    const composeFiles = [env.COMPOSE_FILE || "docker-compose.yml"];
+    if (options?.projectName && overrideExists) composeFiles.push(`docker-compose.override.${options.projectName}.yml`);
+    if (projectMountsPath && projectMountsExist) composeFiles.push(projectMountsPath);
+    if (composeFiles.length > 1) env.COMPOSE_FILE = composeFiles.join(":");
 
     // Always use the original stack for `config` (migration input). Once a
     // sandbox is migrated, all other operations use its resolved private model,
@@ -403,6 +408,19 @@ export async function assertNoUserBindMounts(config: unknown, stackDir: string, 
     }
 }
 
+/** True when the project's migrated ingress model still carries PROJECT_MOUNTS targets. */
+async function migratedModelHasProjectMounts(projectName: string): Promise<boolean> {
+    if (!isValidIngressIdentifier(projectName)) return false;
+    try {
+        const model = JSON.parse(await fsp.readFile(ingressComposePath(projectName), "utf-8")) as
+            { services?: Record<string, { volumes?: Array<{ target?: unknown }> }> };
+        return Object.values(model.services ?? {}).some((service) =>
+            (service.volumes ?? []).some((volume) => typeof volume.target === "string" && volume.target.startsWith(`${PROJECT_MOUNTS_ROOT}/`)));
+    } catch {
+        return false;
+    }
+}
+
 /**
  * Start a stack.
  * Agent stacks (those using AGENT_NETWORK variable) get a per-instance
@@ -470,9 +488,17 @@ export async function startStack(stackDir: string, projectName?: string, env?: R
     // Defence in depth: the pinned sources must still resolve to what was validated.
     if (pins) await verifyPinnedMounts(pins);
 
+    // A migrated model that this start did not rewrite (ingress since disabled)
+    // is ignored when this start has project mounts (it would replace COMPOSE_FILE
+    // and drop them) or when it still holds project mounts (it would bring back
+    // mounts this start dropped). Every other migrated model is used as before.
+    const rewroteMigrated = needsIsolation && ingressEnabled();
+    const ignoreMigrated = !rewroteMigrated && !!projectName
+        && (!!pins?.some((pin) => pin.key.startsWith("PROJECT_MOUNT_")) || await migratedModelHasProjectMounts(projectName));
+
     // Try up -d. On container name conflict (ghost from a previous run or
     // different project), extract the conflicting name, force-remove it, and retry.
-    let result = await execCompose(stackDir, ["up", "-d"], { projectName, env, onLog, allowFailure: true });
+    let result = await execCompose(stackDir, ["up", "-d"], { projectName, env, onLog, allowFailure: true, ignoreMigrated });
 
     const ghostName = result.code !== 0 && result.stderr.includes("is already in use by container")
         ? result.stderr.match(/container name "\/([^"]+)" is already in use/)?.[1]
@@ -484,7 +510,7 @@ export async function startStack(stackDir: string, projectName?: string, env?: R
         if (rmResult.status !== 0) {
             logger.warn({ ghostName, err: rmResult.stderr }, "startStack: failed to remove conflicting container");
         }
-        result = await execCompose(stackDir, ["up", "-d"], { projectName, env, onLog });
+        result = await execCompose(stackDir, ["up", "-d"], { projectName, env, onLog, ignoreMigrated });
     } else if (result.code !== 0) {
         throw new Error(result.stderr.trim() || `docker compose up -d failed`);
     }
@@ -729,10 +755,11 @@ export async function getServiceLogs(
  */
 export async function execDockerRun(
     args: string[],
-    options?: { onLog?: (message: string) => void }
+    options?: { onLog?: (message: string) => void; signal?: AbortSignal }
 ): Promise<ComposeResult> {
     const result = await execDocker(["run", "--rm", ...args], {
-        onLog: options?.onLog
+        onLog: options?.onLog,
+        signal: options?.signal,
     });
 
     if (result.status !== 0) {

@@ -37,6 +37,22 @@ describe('OpenCode V1 normalization', () => {
     expect(openCodeEnv({ PATH: bin, OPENCODE_CONFIG: '/custom.json' }).OPENCODE_CONFIG).toBe('/custom.json');
   });
 
+  test('passes the relay MCP servers as remote servers, next to a user-set OPENCODE_CONFIG', () => {
+    const root = mkdtempSync(join(tmpdir(), 'carapa-opencode-mcp-'));
+    roots.push(root);
+    const servers = [{ name: 'carapa-mail', url: 'http://api-relay:8080/carapa-mail/mcp' }, { name: 'notion', url: 'http://api-relay:8080/notion/mcp' }];
+    const remote = { 'carapa-mail': { type: 'remote', url: servers[0].url }, notion: { type: 'remote', url: servers[1].url } };
+    const generated = openCodeEnv({ PATH: root, TMPDIR: root }, servers);
+    expect(JSON.parse(readFileSync(generated.OPENCODE_CONFIG, 'utf8')).mcp).toEqual(remote);
+    expect(generated.OPENCODE_CONFIG).not.toBe(openCodeEnv({ PATH: root, TMPDIR: root }).OPENCODE_CONFIG);
+    expect(JSON.parse(readFileSync(openCodeEnv({ PATH: root, TMPDIR: root }).OPENCODE_CONFIG, 'utf8'))).not.toHaveProperty('mcp');
+
+    const preset = openCodeEnv({ PATH: root, OPENCODE_CONFIG: '/custom.json', OPENCODE_CONFIG_CONTENT: '{"model":"x/y","mcp":{"own":{"type":"remote","url":"http://own"}}}' }, servers);
+    expect(preset.OPENCODE_CONFIG).toBe('/custom.json');
+    expect(JSON.parse(preset.OPENCODE_CONFIG_CONTENT)).toEqual({ model: 'x/y', mcp: { own: { type: 'remote', url: 'http://own' }, ...remote } });
+    expect(openCodeEnv({ PATH: root, OPENCODE_CONFIG: '/custom.json' }, [])).not.toHaveProperty('OPENCODE_CONFIG_CONTENT');
+  });
+
   test('forwards the selected reasoning effort as an OpenCode variant', () => {
     expect(openCodeRunCommand({
       args: {

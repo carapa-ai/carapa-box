@@ -36,7 +36,9 @@ export function preparePrimeRelay(context: RunContext): void {
     context.env.PRIME_AGENT_MODELS_TEMPLATE || '/usr/local/share/carapa/prime-models.json';
   mkdirSync(configDir, { recursive: true });
   let models = parseJson(modelsPath);
-  if (!objectWithProviders(models)) models = parseJson(templatePath);
+  // The image ships no model list: a deployment mounts its own template, and without one Prime
+  // starts from the relay provider alone.
+  if (!objectWithProviders(models)) models = existsSync(templatePath) ? parseJson(templatePath) : { providers: {} };
   if (!objectWithProviders(models)) throw new Error(`Prime Agent model template is invalid: ${templatePath}`);
   models.providers['carapa-codex'] = {
     ...(models.providers['carapa-codex'] ?? {}),

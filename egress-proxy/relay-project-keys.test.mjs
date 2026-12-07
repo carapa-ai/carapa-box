@@ -7,7 +7,7 @@ import path from 'node:path';
 import { once } from 'node:events';
 import { Readable } from 'node:stream';
 import { startApiRelay } from './api-relay/api-relay.mjs';
-import { allowRuleMatches, readAccountRegistry, validAllowRule } from './api-relay/provider-account-config.mjs';
+import { allowRuleMatches, readAccountRegistry, selectProjectGrant, validAllowRule } from './api-relay/provider-account-config.mjs';
 
 const CLIENT_TOKEN = 'glpat-read-only';
 const PROJECT_TOKEN = 'glpat-project-issues';
@@ -258,4 +258,55 @@ test('an allow rule may end in one slash, matched exactly; other empty segments 
   expect(allowRuleMatches(rule('/'), 'GET', '/')).toBe(true);
   expect(allowRuleMatches(rule('/'), 'GET', '/x')).toBe(false);
   expect(allowRuleMatches(rule('/'), 'GET', '')).toBe(false);
+});
+
+test('an mcpPath implicitly allows POST, GET and DELETE on exactly that path, nothing else', () => {
+  const grant = { name: 'crm', containers: ['app-1'], allow: [{ method: 'GET', path: '/other' }], mcpPath: '/mcp' };
+  const select = (method, url) => selectProjectGrant([grant], 'crm', 'app-1.agent_egress', method, url);
+  for (const method of ['POST', 'GET', 'DELETE']) expect(select(method, '/mcp?x=1')).toBe(grant);
+  expect(select('GET', '/other')).toBe(grant);
+  for (const [method, url] of [['PUT', '/mcp'], ['PATCH', '/mcp'], ['POST', '/mcp/x'], ['POST', '/mcp/'], ['POST', '/%6dcp'], ['POST', '/'], ['POST', '']]) {
+    expect(select(method, url)).toBeNull();
+  }
+  expect(selectProjectGrant([grant], 'crm', 'other-1.agent_egress', 'POST', '/mcp')).toBeNull();
+  // Without an mcpPath the integration behaves as before.
+  expect(selectProjectGrant([{ ...grant, mcpPath: undefined }], 'crm', 'app-1.agent_egress', 'POST', '/mcp')).toBeNull();
+});
+
+test('an mcpPath integration with empty allow serves POST, GET and DELETE on the MCP path and refuses other paths with 403', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'api-relay-mcp-empty-allow-'));
+  const clients = path.join(root, 'clients');
+  const accounts = path.join(root, 'accounts');
+  fs.mkdirSync(clients);
+  writeAccounts(accounts, [
+    { provider: 'custom', route: 'brain', host: 'brain.test', pathPrefix: '', auth: { type: 'bearer' },
+      token: 'brain-secret', allow: [], mcpPath: '/mcp' },
+  ]);
+  const calls = [];
+  let relay;
+  try {
+    relay = startApiRelay({
+      port: 0, host: '127.0.0.1', clientsDir: clients, hostnameResolver: () => 'demo-site-demo-app-php84-1.agent_egress',
+      env: { HTTP_PROXY: 'http://127.0.0.1:1', SNI_BRIDGE_PORT: '0', PROVIDER_ACCOUNTS_DIR: accounts },
+      externalRequest: async (provider, targetPath, method, headers) => {
+        const lower = Object.fromEntries(Object.entries(headers).map(([key, value]) => [key.toLowerCase(), value]));
+        calls.push({ host: provider.host, targetPath, method, authorization: lower.authorization });
+        const upstream = Readable.from([Buffer.from('{}')]);
+        upstream.statusCode = 200; upstream.headers = { 'content-type': 'application/json' };
+        return upstream;
+      },
+    });
+    if (!relay.server.listening) await once(relay.server, 'listening');
+    const { port } = relay.server.address();
+    for (const method of ['POST', 'GET', 'DELETE']) {
+      expect(await send(port, method, '/brain/mcp')).toBe(200);
+      expect(calls.at(-1)).toEqual({ host: 'brain.test', targetPath: '/mcp', method, authorization: 'Bearer brain-secret' });
+    }
+    expect(await send(port, 'GET', '/brain/other')).toBe(403);
+    expect(await send(port, 'PUT', '/brain/mcp')).toBe(403);
+    expect(calls).toHaveLength(3);
+  } finally {
+    relay?.server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

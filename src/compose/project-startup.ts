@@ -4,6 +4,7 @@ import { execDocker, splitDockerOutput } from '../utils.js';
 import { atomicJson, isValidIngressIdentifier } from '../ingress.js';
 import { getStateDir } from '../installation-paths.js';
 import { logger } from '../logger.js';
+import { describeContainerExit, lastContainerExit, lastExitContainerId } from './container-exits.js';
 
 /** Run repository code only in the selected container, with its configured user/CWD. */
 export async function runProjectAfterStart(
@@ -93,6 +94,21 @@ export async function recordProjectStartup(projectName: string, service?: string
     await atomicJson(path.join(deps.directory, `${projectName}.json`), record);
 }
 
+/** " after ..." with why the container died, only when the death Box saw falls between the two starts. */
+async function restartCause(projectName: string, service: string, previousStart: string, newStart: string, deps: StartupDeps): Promise<string> {
+    const exit = lastContainerExit(projectName, service);
+    if (!exit) return '';
+    const died = Date.parse(exit.at);
+    if (!(died >= Date.parse(previousStart) && died <= Date.parse(newStart))) return ''; // An older death: not this restart.
+    let memoryLimit: number | undefined;
+    const containerId = lastExitContainerId(projectName, service);
+    if (exit.oomKilled && containerId) {
+        const inspected = await deps.execDocker(['inspect', '--format', '{{.HostConfig.Memory}}', containerId]);
+        if (inspected.status === 0) memoryLimit = Number(inspected.stdout.trim()) || undefined;
+    }
+    return ` ${describeContainerExit(exit, memoryLimit)}`;
+}
+
 /** Rerun the project hook when a recorded sandbox's container restarted outside sandbox_start. */
 export async function resumeProjectStartup(projectName: string, deps = startupDefaults()) {
     if (!isValidIngressIdentifier(projectName)) return;
@@ -106,7 +122,8 @@ export async function resumeProjectStartup(projectName: string, deps = startupDe
         if (!startedAt || startedAt === record.startedAt) return;
         // Record first: a failing hook is reported once per container start, not retried in a loop.
         await atomicJson(file, { service: record.service, startedAt } satisfies StartupRecord);
-        logger.info({ projectName }, '[project after-start] Container restarted outside sandbox_start; rerunning project hook');
+        const cause = await restartCause(projectName, record.service || 'agent', record.startedAt, startedAt, deps);
+        logger.info({ projectName }, `[project after-start] Container restarted outside sandbox_start${cause}; rerunning project hook`);
         const result = await runProjectAfterStart(projectName, record.service, undefined, deps);
         if (result) logger.info({ projectName }, result);
     } catch (error) {

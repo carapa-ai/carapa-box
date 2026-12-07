@@ -1,13 +1,26 @@
-import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 const transcript = process.env.TEST_PROTOCOL_TRANSCRIPT!;
 const send = (value: unknown) => process.stdout.write(JSON.stringify(value) + '\n');
 let sessionId = `native-agy-${process.pid}`;
 // Like the real CLI: storage follows --gemini-dir, never GEMINI_HOME.
-const conversations = join(process.argv[process.argv.indexOf('--gemini-dir') + 1], 'antigravity-cli', 'conversations');
+const geminiDir = process.argv[process.argv.indexOf('--gemini-dir') + 1];
+const conversations = join(geminiDir, 'antigravity-cli', 'conversations');
 mkdirSync(conversations, { recursive: true });
+// Like the real CLI: configured MCP servers connect in the background, then each tool's schema file appears.
+const mcpConfig = join(geminiDir, 'config', 'mcp_config.json');
+const configuredMcp = existsSync(mcpConfig) ? Object.keys(JSON.parse(readFileSync(mcpConfig, 'utf8')).mcpServers) : [];
+const schemaDir = (name: string) => join(geminiDir, 'antigravity-cli', 'mcp', name);
+setTimeout(() => {
+  for (const name of configuredMcp) {
+    mkdirSync(schemaDir(name), { recursive: true });
+    writeFileSync(join(schemaDir(name), 'tool.json'), '{}');
+  }
+}, 500);
 let promptId: unknown;
+// Whether the current prompt sent the `ask_question` tool call together with its form request.
+let withTool = false;
 // The model the session runs on: the CLI default until set_config_option changes it.
 let currentModel = 'gemini-default';
 appendFileSync(transcript, JSON.stringify({ startup: true, pid: process.pid,
@@ -27,6 +40,18 @@ for await (const line of createInterface({ input: process.stdin })) {
   const request = JSON.parse(line);
   appendFileSync(transcript, JSON.stringify(request) + '\n');
   if (request.id === 'permission-1' && request.result) { complete(); continue; }
+  if (request.id === 'elicit-1' && request.result && withTool) {
+    // The real CLI also sent the question as an `ask_question` tool call; after the answer the turn goes on for a while.
+    update({ sessionUpdate: 'tool_call_update', toolCallId: 'tool-call_1', title: 'Run ask_question', status: 'completed' });
+    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Thanks, continuing' } });
+    setTimeout(() => send({ id: promptId, result: { stopReason: 'end_turn' } }), 1_500);
+    continue;
+  }
+  if (request.id === 'elicit-1' && (request.result || request.error)) {
+    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: request.error ? 'asked in chat' : 'continued' } });
+    send({ id: promptId, result: { stopReason: 'end_turn' } });
+    continue;
+  }
   switch (request.method) {
     case 'initialize': send({ id: request.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } } }); break;
     case 'authenticate': send({ id: request.id, result: {} }); break;
@@ -42,6 +67,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       send({ id: request.id, result: { configOptions: [] } }); break;
     case 'session/prompt': {
       promptId = request.id;
+      appendFileSync(transcript, JSON.stringify({ promptMcpConnected: configuredMcp.filter(name => existsSync(schemaDir(name))) }) + '\n');
       const text = request.params.prompt[0].text;
       if (text === 'hold') break;
       if (text === 'provider-error') {
@@ -50,6 +76,30 @@ for await (const line of createInterface({ input: process.stdin })) {
           update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: chunk } });
         }
         send({ id: promptId, result: { stopReason: 'end_turn' } });
+        break;
+      }
+      // The CLI's form request for questions: it takes no reply until answered, and a rejected one is asked in chat.
+      withTool = text === 'ask-elicit' || text === 'elicit-ask';
+      const askTool = { sessionUpdate: 'tool_call', toolCallId: 'tool-call_1', title: 'Run ask_question', status: 'in_progress',
+        rawInput: { questions: [{ question: 'Which layout?', options: ['Rows', 'Columns'], is_multi_select: false }] } };
+      if (withTool) {
+        if (text === 'ask-elicit') update(askTool);
+        send({ jsonrpc: '2.0', id: 'elicit-1', method: 'elicitation/create', params: {
+          mode: 'form', message: 'Questions', requestedSchema: { type: 'object', required: ['layout'], properties: {
+            layout: { type: 'string', title: 'Which layout?', oneOf: [{ const: 'rows', title: 'Rows' }, { const: 'cols', title: 'Columns' }] },
+          } },
+        } });
+        if (text === 'elicit-ask') update(askTool);
+        break;
+      }
+      if (text === 'elicit' || text === 'elicit-url') {
+        send({ jsonrpc: '2.0', id: 'elicit-1', method: 'elicitation/create', params: text === 'elicit' ? {
+          mode: 'form', message: 'Questions', requestedSchema: { type: 'object', required: ['extras'], properties: {
+            layout: { type: 'string', title: 'Which layout?', oneOf: [{ const: 'rows', title: 'Rows' }, { const: 'cols', title: 'Columns' }] },
+            layout_other: { type: 'string', title: 'Other' },
+            extras: { type: 'array', title: 'Which extras?', items: { enum: ['tests', 'docs'] } },
+          } },
+        } : { mode: 'url', message: 'Sign in', url: 'https://example.com', elicitationId: 'e1' } });
         break;
       }
       update({ sessionUpdate: 'tool_call', toolCallId: 'tool-1', title: 'read', rawInput: { path: 'file' } });

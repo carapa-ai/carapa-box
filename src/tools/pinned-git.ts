@@ -132,7 +132,44 @@ function checkRefspec(spec: string): string | null {
     return SAFE_REFSPEC.test(spec) ? null : `Unsupported refspec "${spec}"`;
 }
 
-export function planPinnedRemoteGit(argv: string[], pinnedUrl: string): PinnedPlan | { error: string } {
+/** A plan plus the nested repository (`-C <dir>`) its keyless steps run in. */
+export type PinnedGitPlan = PinnedPlan & { repoDir?: string };
+
+const REPO_DIR_CHARS = /^[A-Za-z0-9._@+/-]+$/;
+
+/** Returns a reason when `dir` is not an acceptable relative nested-repository directory, else null. */
+function checkRepoDir(dir: string): string | null {
+    if (dir === "") return "-C directory must not be empty";
+    if (dir.startsWith("/")) return "-C directory must be relative to the repository root";
+    if (dir.startsWith("-")) return "-C directory must not start with '-'";
+    if (!REPO_DIR_CHARS.test(dir)) return "-C directory contains unsupported characters";
+    const segments = dir.split("/");
+    if (segments.includes("")) return "-C directory must not contain empty segments";
+    if (segments.includes("..")) return "-C directory must not contain '..'";
+    // A "." segment can resolve to the workspace root, whose repository is the agent's own.
+    if (segments.includes(".")) return "-C directory must not contain '.' segments";
+    return null;
+}
+
+/**
+ * Plan a pinned remote op. One leading `-C <dir>` (a nested repository below the
+ * workspace) is accepted; any other global option is refused.
+ */
+export function planPinnedRemoteGit(argv: string[], pinnedUrl: string): PinnedGitPlan | { error: string } {
+    if (argv[0] !== "-C") return planPinnedSubcommand(argv, pinnedUrl);
+    const dir = argv[1] ?? "";
+    const dirError = checkRepoDir(dir);
+    if (dirError) return { error: `${dirError} with a pinned remoteUrl` };
+    const rest = argv.slice(2);
+    if (rest[0]?.startsWith("-")) return { error: "Only one leading -C <dir> is supported with a pinned remoteUrl; other global git options are not" };
+    const plan = planPinnedSubcommand(rest, pinnedUrl);
+    if ("error" in plan) return plan;
+    if (plan.kind === "clone") return { error: "Global git options are not supported with a pinned remoteUrl: clone cannot use -C" };
+    // ls-remote never touches the repository.
+    return plan.kind === "ls-remote" ? plan : { ...plan, repoDir: dir };
+}
+
+function planPinnedSubcommand(argv: string[], pinnedUrl: string): PinnedPlan | { error: string } {
     if (argv.length === 0 || argv[0].startsWith("-")) return { error: "Global git options are not supported with a pinned remoteUrl" };
     const sub = argv[0];
     const rest = argv.slice(1);
@@ -249,7 +286,7 @@ export function workspaceMountArgs(opts: { repoPath: string; repoSubpath?: strin
 /** Keyless container with the agent repo, no network, no keys. */
 export function buildKeylessGitDockerArgs(
     argv: string[],
-    opts: { repoPath: string; repoSubpath?: string; stageVolume?: string },
+    opts: { repoPath: string; repoSubpath?: string; stageVolume?: string; confineToWorkspace?: boolean },
     overrides: ReadonlyArray<readonly [string, string]>,
 ): string[] {
     const withSafe: Array<readonly [string, string]> = [...overrides, ["safe.directory", "*"]];
@@ -262,6 +299,8 @@ export function buildKeylessGitDockerArgs(
         "--security-opt", "no-new-privileges",
         "--user", "1000:1000",
         ...gitHardeningEnvArgs(withSafe, "file"),
+        // Discovery from a `-C <dir>` that is no repository must not climb to the workspace root repository.
+        ...(opts.confineToWorkspace ? ["-e", "GIT_CEILING_DIRECTORIES=/workspace"] : []),
         "--entrypoint", "git",
         GIT_IMAGE, ...argv,
     ];
@@ -322,8 +361,9 @@ export async function runPinnedRemoteGit(
     const plan = planPinnedRemoteGit(argv, pinnedUrl);
     if ("error" in plan) throw new Error(plan.error);
     const logOpts = { onLog: opts.onLog };
+    const dirArgs = plan.repoDir ? ["-C", plan.repoDir] : [];
     const keyless = (gitArgv: string[], stageVolume?: string) =>
-        deps.dockerRun(buildKeylessGitDockerArgs(gitArgv, { repoPath: opts.repoPath, repoSubpath: opts.repoSubpath, stageVolume }, deps.overrides), logOpts);
+        deps.dockerRun(buildKeylessGitDockerArgs([...dirArgs, ...gitArgv], { repoPath: opts.repoPath, repoSubpath: opts.repoSubpath, stageVolume, confineToWorkspace: !!plan.repoDir }, deps.overrides), logOpts);
 
     if (plan.kind === "local") return keyless(plan.argv);
 

@@ -26,6 +26,9 @@ function readTrimmed(file: string): string | null {
     }
 }
 
+/** CarapaBox release version, from the app's package.json. */
+export const BOX_VERSION: string = JSON.parse(fs.readFileSync(path.join(findAppRoot(), "package.json"), "utf8")).version;
+
 /** Reads VERSION / BUILD_TIME stamped at image build time; missing files fall back to dev values. */
 export function readBuildInfo(root: string = findAppRoot(), startedAt: string = new Date().toISOString()): BuildInfo {
     return {

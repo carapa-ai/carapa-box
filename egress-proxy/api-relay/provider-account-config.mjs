@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { MCP_AUTH, validateMcpOAuthConfig } from './mcp-oauth.mjs';
 
 export const ACCOUNT_PROVIDERS = ['anthropic', 'codex', 'antigravity', 'meta', 'xai', 'cursor'];
 // API-key accounts: the admin pastes a key instead of signing in. Each name is
@@ -46,7 +47,12 @@ export const validAllowRule = rule => !!rule && typeof rule === 'object' && !Arr
   Object.keys(rule).every(key => key === 'method' || key === 'path') &&
   ALLOW_METHODS.includes(rule.method) && typeof rule.path === 'string' && rule.path.length <= 512 &&
   rule.path.startsWith('/') && ruleSegments(rule.path).every(validRuleSegment);
-export const validAllowRules = rules => Array.isArray(rules) && rules.length >= 1 && rules.length <= MAX_ALLOW_RULES && rules.every(validAllowRule);
+// The MCP endpoint of a custom integration: a literal route-relative path (no `*`).
+export const validMcpPath = value => typeof value === 'string' && value.length <= 200 && validAllowRule({ method: 'GET', path: value }) &&
+  !value.split('/').includes('*');
+const MCP_METHODS = ['POST', 'GET', 'DELETE'];
+export const validAllowRules = (rules, { allowEmpty = false } = {}) => Array.isArray(rules) &&
+  rules.length >= (allowEmpty ? 0 : 1) && rules.length <= MAX_ALLOW_RULES && rules.every(validAllowRule);
 // Docker container names, without the network suffix the relay sees after the first dot.
 const validContainerName = value => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(value);
 export const validContainers = list => Array.isArray(list) && list.length >= 1 && list.length <= MAX_PROJECT_CONTAINERS &&
@@ -68,9 +74,18 @@ export function projectGrantsFor(grants, route, hostname) {
   const container = hostname.split('.')[0];
   return grants.filter(g => g.name === route && g.containers.includes(container));
 }
-/** The project integration that serves this request, if any: the container's own route and an allowed call. */
+/** The project integration that serves this request, if any: the container's own route and an allowed call; an `mcpPath` also allows POST, GET and DELETE on exactly that path. */
 export function selectProjectGrant(grants, route, hostname, method, url) {
-  return projectGrantsFor(grants, route, hostname).find(g => g.allow.some(rule => allowRuleMatches(rule, method, url))) || null;
+  return projectGrantsFor(grants, route, hostname).find(g => g.allow.some(rule => allowRuleMatches(rule, method, url)) ||
+    (g.mcpPath !== undefined && MCP_METHODS.includes(method) && allowRuleMatches({ method, path: g.mcpPath }, method, url))) || null;
+}
+/** The calling container's project integrations that declare an MCP endpoint, one per route. */
+export function mcpGrantsFor(grants, hostname) {
+  if (!grants?.length || !hostname) return [];
+  const container = hostname.split('.')[0];
+  const byRoute = new Map();
+  for (const g of grants) if (g.mcpPath !== undefined && g.containers.includes(container) && !byRoute.has(g.name)) byRoute.set(g.name, g);
+  return [...byRoute.values()];
 }
 
 // Route names a custom integration cannot take: the relay's own providers,
@@ -105,10 +120,14 @@ function integrationPreset(provider, host) {
   return null;
 }
 function validProjectIntegration(a) {
-  if (!INTEGRATION_PROVIDERS.includes(a.provider) || !validProjectRef(a.project) || !validContainers(a.containers) || !validAllowRules(a.allow)) return false;
-  if (a.provider !== 'custom') return a.route === undefined && a.pathPrefix === undefined && a.auth === undefined;
+  if (!INTEGRATION_PROVIDERS.includes(a.provider) || !validProjectRef(a.project) || !validContainers(a.containers)) return false;
+  if (a.provider !== 'custom') {
+    return validAllowRules(a.allow) && a.route === undefined && a.pathPrefix === undefined && a.auth === undefined && a.mcpPath === undefined;
+  }
+  const hasMcpPath = a.mcpPath !== undefined;
+  if (hasMcpPath && !validMcpPath(a.mcpPath)) return false;
   // A custom route is HTTPS on the default port only (the relay's egress allows 443).
-  return validRouteName(a.route) && !RESERVED_ROUTES.has(a.route) && !/:/.test(a.host) &&
+  return validAllowRules(a.allow, { allowEmpty: hasMcpPath }) && validRouteName(a.route) && !RESERVED_ROUTES.has(a.route) && !/:/.test(a.host) &&
     validPathPrefix(a.pathPrefix) && validTokenAuth(a.auth);
 }
 /** The route, upstream and token placement a project integration serves. */
@@ -155,7 +174,7 @@ export function readAccountRegistry(directory) {
     }
     // Only a project integration carries its containers, rules and (custom) route.
     if (a.scope === 'project' ? !validProjectIntegration(a)
-      : ['project', 'containers', 'allow', 'route', 'pathPrefix', 'auth'].some(key => a[key] !== undefined)) throw new Error('Invalid provider account');
+      : ['project', 'containers', 'allow', 'route', 'pathPrefix', 'auth', 'mcpPath'].some(key => a[key] !== undefined)) throw new Error('Invalid provider account');
     if (a.workspaceId !== undefined && (a.provider !== 'anthropic-api' || !validWorkspaceId(a.workspaceId))) throw new Error('Invalid provider account');
     const named = CODE_HOST_PROVIDERS.includes(a.provider) || a.provider === 'custom';
     if (named !== (a.host !== undefined) || (a.host !== undefined && !validHost(a.host))) throw new Error('Invalid provider account');
@@ -187,6 +206,7 @@ export function applyProviderAccounts(directory, configuration) {
       const keyFile = path.join(directory, 'credentials', account.credentialId + '.json');
       const { route: name, host, pathPrefix, auth } = integrationRoute(account);
       next.projectGrants.push({ name, project: account.project, containers: account.containers, allow: account.allow,
+        ...(account.mcpPath !== undefined ? { mcpPath: account.mcpPath } : {}),
         route: { auth: 'apikey', keyFile, host, pathPrefix, tokenAuth: auth } });
       continue;
     }
@@ -246,4 +266,68 @@ export function anthropicAdminKeys(directory) {
   const accounts = directory ? readAccountRegistry(directory) : [];
   return accounts.filter(a => a.provider === 'anthropic-admin').map(account => ({ account,
     file: path.join(directory, 'credentials', account.credentialId + '.json') }));
+}
+
+// ── Admin-managed MCP services ─────────────────────────────────────────────
+
+export const MCP_SERVICE_LIMIT = 50;
+// clientSecretEnv and redirectUri stay operator-only (relay-clients files).
+export const MCP_SERVICE_KEYS = ['url', 'projects', 'login', 'authHosts', 'clientId', 'scopes', 'mediateElicitation'];
+export const mcpServicesFile = directory => path.join(directory, 'mcp', 'services.json');
+
+/** Whether a relay route, service or project integration already uses this name. */
+export const routeDefined = (configuration, name) => !!configuration && (
+  [configuration.defaults, ...(configuration.clients || [])].some(c => c && (Object.hasOwn(c.providers || {}, name) || Object.hasOwn(c.services || {}, name))) ||
+  (configuration.projectGrants || []).some(grant => grant.name === name));
+
+/** Throws unless `entry` is a plain object of allowed keys that validates as an mcp-oauth service. */
+export function validateMcpServiceEntry(name, entry) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry) || Object.keys(entry).some(key => !MCP_SERVICE_KEYS.includes(key))) {
+    throw new Error('Invalid MCP service registry entry');
+  }
+  // `services[name] = ...` with this name would replace the object's prototype.
+  if (name === '__proto__') throw new Error('Invalid MCP service registry entry');
+  validateMcpOAuthConfig(name, entry);
+  return entry;
+}
+
+/**
+ * The admin-managed MCP services in `<directory>/mcp/services.json`, as name -> entry; `{}` when the
+ * file is missing. Throws when it is unreadable or any entry is invalid (the file is used as a whole).
+ */
+export function readMcpServiceRegistry(directory) {
+  const file = mcpServicesFile(directory);
+  let fd;
+  try { fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW); }
+  catch (error) { if (error?.code === 'ENOENT') return {}; throw error; }
+  let parsed;
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size > 1024 * 1024) throw new Error('Invalid MCP service registry');
+    parsed = JSON.parse(fs.readFileSync(fd, 'utf8'));
+  } finally { fs.closeSync(fd); }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || Object.keys(parsed).some(key => key !== 'services') ||
+      !parsed.services || typeof parsed.services !== 'object' || Array.isArray(parsed.services)) throw new Error('Invalid MCP service registry');
+  const entries = Object.entries(parsed.services);
+  if (entries.length > MCP_SERVICE_LIMIT) throw new Error('Invalid MCP service registry');
+  for (const [name, entry] of entries) validateMcpServiceEntry(name, entry);
+  return parsed.services;
+}
+
+/**
+ * Adds the registry's services to the default client as `mcp-oauth`. A name the operator's files or the
+ * provider accounts already define wins. An invalid registry is ignored as a whole: it must never
+ * disable the rest of the relay's routing.
+ */
+export function applyMcpServiceRegistry(directory, configuration, log = console.error) {
+  if (!directory) return configuration;
+  let registry;
+  try { registry = readMcpServiceRegistry(directory); }
+  catch { log('[relay] MCP service registry ignored: unreadable or invalid'); return configuration; }
+  const next = structuredClone(configuration);
+  for (const [name, entry] of Object.entries(registry)) {
+    if (routeDefined(configuration, name)) { log('[relay] MCP service registry entry skipped, name already defined: ' + name); continue; }
+    (next.defaults ||= { providers: {}, services: {} }).services[name] = { ...entry, auth: MCP_AUTH };
+  }
+  return next;
 }

@@ -84,7 +84,7 @@ USER 0
 
 LABEL org.opencontainers.image.title="carapa-box" \
       org.opencontainers.image.description="Hardened MCP server for Docker Compose stack management" \
-      org.opencontainers.image.version="0.1.0"
+      org.opencontainers.image.version="0.2.0"
 
 # Preserve DHI's nonroot account; add its Docker supplementary group.
 COPY --from=build /etc/group /etc/group
@@ -134,7 +134,7 @@ USER nonroot
 EXPOSE 3100
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
-  CMD kill -0 1 || exit 1
+  CMD ["bun", "-e", "const r = (process.env.MCP_SANDBOX_HOST || '').trim(); const h = !r || r === '0.0.0.0' || r === '::' || r === '[::]' ? '127.0.0.1' : (r.includes(':') && !r.startsWith('[') ? '[' + r + ']' : r); const p = (process.env.MCP_SANDBOX_PORT || '').trim() || '3100'; try { const res = await fetch('http://' + h + ':' + p + '/health', { signal: AbortSignal.timeout(5000) }); process.exit(res.status === 200 && (await res.json())?.status === 'ok' ? 0 : 1); } catch { process.exit(1); }"]
 
 ENTRYPOINT ["/app/scripts/entrypoint.sh"]
 CMD ["bun", "run", "/app/dist/index.js", "--http"]

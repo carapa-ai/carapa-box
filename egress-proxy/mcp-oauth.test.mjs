@@ -189,7 +189,13 @@ test('readRelayConfigs accepts a valid mcp-oauth service and rejects unsafe defi
     { ...good, authHosts: ['127.0.0.1'] }, { ...good, redirectUri: 'http://evil.example.com/cb' },
     { ...good, clientSecretEnv: 'SECRET' },
     { ...good, host: 'db.internal' }, { ...good, port: 5432 }, { ...good, protocol: 'http' }, { ...good, pathPrefix: '/x' },
+    { ...good, login: 'bearer' }, { ...good, login: '' }, { ...good, login: null }, { ...good, login: 123 },
+    { ...good, login: 'token', authHosts: ['auth.example.com'] }, { ...good, login: 'token', authHosts: [] },
+    { ...good, login: 'token', clientId: 'cid' }, { ...good, login: 'token', scopes: ['read'] },
+    { ...good, login: 'token', clientSecretEnv: 'SECRET' }, { ...good, login: 'token', redirectUri: REDIRECT },
   ];
+  expect(readRelayConfigs(relayConfig({ notion: { ...good, login: 'token', mediateElicitation: true } })).defaults.services.notion.login).toBe('token');
+  expect(readRelayConfigs(relayConfig({ notion: { ...good, login: 'oauth' } })).defaults.services.notion.login).toBe('oauth');
   for (const service of bad) expect(() => readRelayConfigs(relayConfig({ notion: service }))).toThrow();
   for (const name of ['anthropic', 'mcp-relay', 'board-api']) expect(() => readRelayConfigs(relayConfig({ [name]: good }))).toThrow();
 });
@@ -310,6 +316,78 @@ test('login: a project outside the allowlist fails and a wrong-state callback st
   expect(t.net.calls.some(call => call.url.endsWith('/token'))).toBe(false);
 });
 
+test('login: returnOrigin uses a per-login Board callback for DCR, rejects mismatched callbacks, and keeps paste for default/static/operator configs', async () => {
+  const origin = 'https://board.example.com';
+  const t = processor();
+  const id = crypto.randomUUID();
+  const expectedRedirect = `${origin}/mcp-oauth/callback/${id}`;
+  const dir = t.attempt(id, { 'request.json': { service: 'notion', project: 'proj-a', returnOrigin: origin } });
+  await t.proc.scan();
+  const status = t.status(dir);
+  expect(status.state).toBe('awaitingCallback');
+  expect(status.callback).toBe('board');
+  const authUrl = new URL(status.authorizationUrl);
+  expect(authUrl.searchParams.get('redirect_uri')).toBe(expectedRedirect);
+  const dcr = t.net.calls.find(call => call.url.endsWith('/register')).payload;
+  expect(dcr.redirect_uris).toEqual([expectedRedirect]);
+  const state = authUrl.searchParams.get('state');
+
+  // Completing with the matching Board callback URL exchanges the code with that same redirect_uri and connects.
+  fs.writeFileSync(path.join(dir, 'callback.json'), JSON.stringify({ value: `${expectedRedirect}?code=board-code&state=${state}` }));
+  await t.proc.scan();
+  expect(t.status(dir).state).toBe('connected');
+  const exchange = t.net.calls.find(call => call.url.endsWith('/token')).payload;
+  expect(exchange).toMatchObject({ grant_type: 'authorization_code', code: 'board-code', redirect_uri: expectedRedirect, resource: MCP });
+  expect(await t.proc.getMcpAuth('notion', 'proj-a')).toEqual({ headers: { authorization: 'Bearer access-1' } });
+
+  // A callback with a different path, different origin (including the loopback default), or wrong state fails with callback_mismatch.
+  const mismatches = [
+    `${origin}/mcp-oauth/callback/${crypto.randomUUID()}?code=c&state=STATE`,
+    `https://evil.example.com/mcp-oauth/callback/ID?code=c&state=STATE`,
+    `${REDIRECT}?code=c&state=STATE`,
+    `${origin}/mcp-oauth/callback/ID?code=c&state=wrong`,
+  ];
+  for (const template of mismatches) {
+    const fail = processor();
+    const badId = crypto.randomUUID();
+    const badDir = fail.attempt(badId, { 'request.json': { service: 'notion', project: 'proj-a', returnOrigin: origin } });
+    await fail.proc.scan();
+    const badState = new URL(fail.status(badDir).authorizationUrl).searchParams.get('state');
+    const value = template.replace('ID', badId).replace('STATE', badState);
+    fs.writeFileSync(path.join(badDir, 'callback.json'), JSON.stringify({ value }));
+    await fail.proc.scan();
+    expect(fail.status(badDir)).toMatchObject({ state: 'failed', error: 'callback_mismatch' });
+    expect(fs.existsSync(fail.credential)).toBe(false);
+    expect(fail.net.calls.some(call => call.url.endsWith('/token'))).toBe(false);
+  }
+
+  // No returnOrigin, static clientId, or operator redirectUri (custom or explicitly default) all keep config.redirectUri and callback: "paste".
+  const pasteCases = [
+    { service: normalised(), request: { service: 'notion', project: 'proj-a' }, redirectUri: REDIRECT, expectDcr: true },
+    { service: normalised({ clientId: 'static-client' }), request: { service: 'notion', project: 'proj-a', returnOrigin: origin }, redirectUri: REDIRECT, expectDcr: false },
+    { service: normalised({ redirectUri: 'https://op.example.com/cb' }), request: { service: 'notion', project: 'proj-a', returnOrigin: origin }, redirectUri: 'https://op.example.com/cb', expectDcr: true },
+    { service: normalised({ redirectUri: REDIRECT }), request: { service: 'notion', project: 'proj-a', returnOrigin: origin }, redirectUri: REDIRECT, expectDcr: true },
+  ];
+  for (const c of pasteCases) {
+    const p = processor({}, { notion: c.service });
+    const pId = crypto.randomUUID();
+    const pDir = p.attempt(pId, { 'request.json': c.request });
+    await p.proc.scan();
+    const pStatus = p.status(pDir);
+    expect(pStatus.state).toBe('awaitingCallback');
+    expect(pStatus.callback).toBe('paste');
+    const pAuth = new URL(pStatus.authorizationUrl);
+    expect(pAuth.searchParams.get('redirect_uri')).toBe(c.redirectUri);
+    const pDcr = p.net.calls.find(call => call.url.endsWith('/register'));
+    if (c.expectDcr) expect(pDcr.payload.redirect_uris).toEqual([c.redirectUri]);
+    else expect(pDcr).toBeUndefined();
+    fs.writeFileSync(path.join(pDir, 'callback.json'), JSON.stringify({ value: `${c.redirectUri}?code=paste-code&state=${pAuth.searchParams.get('state')}` }));
+    await p.proc.scan();
+    expect(p.status(pDir).state).toBe('connected');
+    expect(p.net.calls.find(call => call.url.endsWith('/token')).payload.redirect_uri).toBe(c.redirectUri);
+  }
+});
+
 test('revoke.json revokes upstream and deletes the credential; expired attempts are removed', async () => {
   const t = processor();
   const dir = t.attempt(ID, { 'request.json': { service: 'notion', project: 'proj-a' } });
@@ -380,8 +458,9 @@ async function fakeBox(identities) {
 }
 
 /** A relay with a connected credential per project, a fake AS and a recording fake upstream. */
-async function routedRelay({ services, upstream, extraEnv = {}, hostname = SANDBOX_A, projects = ['proj-a', 'proj-b'], clients, identities = { 'proj-a': 'proj-a', 'proj-b': 'proj-b' }, connect = true, relayFileReader, netRoutes = {} } = {}) {
+async function routedRelay({ services, upstream, extraEnv = {}, hostname = SANDBOX_A, projects = ['proj-a', 'proj-b'], clients, identities = { 'proj-a': 'proj-a', 'proj-b': 'proj-b' }, connect = true, relayFileReader, netRoutes = {}, setupAccounts } = {}) {
   const accounts = tempDir();
+  setupAccounts?.(accounts);
   const box = await fakeBox(identities);
   const clientsDir = clients ?? relayConfig({ notion: { auth: 'mcp-oauth', url: MCP, projects, authHosts: ['auth.example.com'], ...services } });
   let counter = 0;
@@ -425,14 +504,16 @@ test('an allowed project gets its own Bearer, only on url.pathname, with client 
       r.state.hostname = sandbox;
       const response = await fetch(r.url('/notion/?x=1'), { method: 'POST', body: '{"jsonrpc":"2.0","method":"tools/call","params":{"name":"search"}}',
         headers: { authorization: 'Bearer sandbox-supplied', 'x-api-key': 'k', 'x-forwarded-for': '1.2.3.4', cookie: 'c=1', 'content-type': 'application/json',
-          accept: 'application/json, text/event-stream', 'mcp-session-id': 's1', 'mcp-protocol-version': '2025-06-18', 'last-event-id': '7' } });
+          accept: 'application/json, text/event-stream', 'mcp-session-id': 's1', 'mcp-protocol-version': '2025-06-18', 'last-event-id': '7',
+          'mcp-method': 'tools/call', 'mcp-name': 'search', 'Mcp-Param-Region': 'eu', 'x-other': 'dropped' } });
       expect(response.status).toBe(200);
       const call = r.seen.at(-1);
       expect(call.provider.host).toBe('mcp.example.com');
       expect(call.target).toBe('/mcp?x=1');
       expect(call.headers.authorization).toBe('Bearer ' + token);
-      expect(call.headers).toMatchObject({ 'mcp-session-id': 's1', 'mcp-protocol-version': '2025-06-18', 'last-event-id': '7', accept: 'application/json, text/event-stream' });
-      for (const name of ['x-api-key', 'x-forwarded-for', 'cookie']) expect(call.headers[name]).toBeUndefined();
+      expect(call.headers).toMatchObject({ 'mcp-session-id': 's1', 'mcp-protocol-version': '2025-06-18', 'last-event-id': '7', accept: 'application/json, text/event-stream',
+        'mcp-method': 'tools/call', 'mcp-name': 'search', 'mcp-param-region': 'eu' });
+      for (const name of ['x-api-key', 'x-forwarded-for', 'cookie', 'x-other']) expect(call.headers[name]).toBeUndefined();
     }
   } finally { r.close(); }
 });
@@ -798,4 +879,322 @@ test('relayCode is 12 hex chars and changes with the content of mcp-oauth.mjs', 
   expect(a).toMatch(/^[0-9a-f]{12}$/);
   expect(await code('one')).toBe(a);
   expect(await code('two')).not.toBe(a);
+});
+
+test('/.mcp-services lists the caller project\'s connected OAuth services and its own MCP integrations only', async () => {
+  const accountEntry = (dir, container, route, mcpPath) => {
+    const credentialId = crypto.randomUUID();
+    fs.mkdirSync(path.join(dir, 'credentials'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'credentials', credentialId + '.json'), JSON.stringify({ apiKey: 'crm-secret' }));
+    return { id: crypto.randomUUID(), credentialId, label: route, scope: 'project', provider: 'custom', route, host: 'crm.example.com', pathPrefix: '/v2',
+      auth: { type: 'bearer' }, project: { stack: 'stack', instance: 'proj-a' }, containers: [container], allow: [{ method: 'GET', path: '/other' }], ...(mcpPath ? { mcpPath } : {}) };
+  };
+  const services = {
+    notion: { auth: 'mcp-oauth', url: MCP, projects: ['proj-a', 'proj-b'], authHosts: ['auth.example.com'] },
+    slack: { auth: 'mcp-oauth', url: MCP, projects: ['proj-a'], authHosts: ['auth.example.com'] },
+    other: { auth: 'mcp-oauth', url: MCP, projects: ['proj-b'], authHosts: ['auth.example.com'] },
+  };
+  const r = await routedRelay({ upstream: () => { throw new Error('never forwarded'); }, projects: ['proj-a'], clients: relayConfig(services),
+    setupAccounts: dir => fs.writeFileSync(path.join(dir, 'accounts.json'), JSON.stringify([
+      accountEntry(dir, 'proj-a-agent-1', 'crm', '/mcp'), accountEntry(dir, 'proj-a-agent-1', 'plain'),
+      accountEntry(dir, 'proj-b-agent-1', 'foreign', '/mcp'), accountEntry(dir, 'proj-a-agent-1', 'notion', '/mcp')])) });
+  try {
+    // notion is connected for proj-a (and also an integration route name: only the OAuth service is listed); slack is listed but not connected; other does not list proj-a.
+    const list = async () => { const response = await fetch(r.url('/.mcp-services')); return [response.status, response.headers.get('cache-control'), await response.json()]; };
+    expect(await list()).toEqual([200, 'no-store', { services: [{ name: 'crm', url: 'http://api-relay:8080/crm/mcp' }, { name: 'notion', url: 'http://api-relay:8080/notion' }] }]);
+    // An unresolvable identity loses the OAuth services; the container's integrations remain.
+    r.state.hostname = 'proj-a-agent-1.agent_egress_unknown';
+    expect((await list())[2]).toEqual({ services: [{ name: 'crm', url: 'http://api-relay:8080/crm/mcp' }, { name: 'notion', url: 'http://api-relay:8080/notion/mcp' }] });
+    expect(r.seen).toEqual([]);
+  } finally { r.close(); }
+});
+
+// ── Token login (static bearer) ─────────────────────────────────────────────
+
+const tokenService = (extra = {}) => validateMcpOAuthConfig('notion', { auth: 'mcp-oauth', url: MCP, projects: ['proj-a'], login: 'token', ...extra });
+
+test('token login: stores credential with zero upstream requests, rejects invalid_token, replaces token, revokes without upstream call, keeps token secret', async () => {
+  const accountsDir = tempDir();
+  const net = network();
+  const logs = [];
+  const proc = createMcpOAuthProcessor({ accountsDir, getServices: () => new Map([['notion', tokenService()]]), request: net.request, log: m => logs.push(m) });
+  const attempt = (id, files) => {
+    const dir = path.join(accountsDir, 'mcp', 'attempts', id);
+    fs.mkdirSync(dir, { recursive: true });
+    for (const [name, value] of Object.entries(files)) fs.writeFileSync(path.join(dir, name), JSON.stringify(value));
+    return dir;
+  };
+  const readStatus = dir => JSON.parse(fs.readFileSync(path.join(dir, 'status.json'), 'utf8'));
+  const credentialFile = path.join(accountsDir, 'mcp', 'credentials', 'notion--proj-a.json');
+  const projectStatusFile = path.join(accountsDir, 'mcp', 'status', 'notion--proj-a.json');
+
+  // Invalid token variants fail with invalid_token and store nothing.
+  for (const bad of ['short7!', 'a'.repeat(4097), 'tok en1234', 'token123\n', 'token123\r\n', 'tok\u00e9n1234', ' token1234', '', 123]) {
+    const badDir = attempt(crypto.randomUUID(), { 'request.json': { service: 'notion', project: 'proj-a' } });
+    await proc.scan();
+    const waiting = readStatus(badDir);
+    expect(waiting.state).toBe('awaitingCallback');
+    expect(waiting.authorizationUrl).toBeUndefined();
+    fs.writeFileSync(path.join(badDir, 'callback.json'), JSON.stringify({ value: bad }));
+    await proc.scan();
+    const failed = readStatus(badDir);
+    expect(failed).toMatchObject({ state: 'failed', error: 'invalid_token' });
+    expect(fs.existsSync(credentialFile)).toBe(false);
+    if (typeof bad === 'string' && bad.length >= 6) {
+      expect(JSON.stringify(failed)).not.toContain(bad);
+      expect(logs.join('\n')).not.toContain(bad);
+    }
+  }
+  expect(net.calls.length).toBe(0);
+
+  // Valid token connects with 0600 credential file and zero upstream requests.
+  const firstToken = 'tok_secret_12345678';
+  const dir1 = attempt(crypto.randomUUID(), { 'request.json': { service: 'notion', project: 'proj-a', returnOrigin: 'https://board.example.com' } });
+  await proc.scan();
+  expect(readStatus(dir1)).toMatchObject({ state: 'awaitingCallback', callback: 'paste' });
+  expect(readStatus(dir1).authorizationUrl).toBeUndefined();
+  fs.writeFileSync(path.join(dir1, 'callback.json'), JSON.stringify({ value: firstToken }));
+  await proc.scan();
+  expect(readStatus(dir1).state).toBe('connected');
+  expect(fs.statSync(credentialFile).mode & 0o777).toBe(0o600);
+  expect(await proc.getMcpAuth('notion', 'proj-a')).toEqual({ headers: { authorization: 'Bearer ' + firstToken } });
+  expect(JSON.parse(fs.readFileSync(projectStatusFile, 'utf8')).state).toBe('connected');
+  expect(net.calls.length).toBe(0);
+  expect(fs.readFileSync(projectStatusFile, 'utf8')).not.toContain(firstToken);
+  expect(fs.readFileSync(path.join(dir1, 'status.json'), 'utf8')).not.toContain(firstToken);
+  expect(logs.join('\n')).not.toContain(firstToken);
+
+  // Later successful login replaces the stored token.
+  const secondToken = 'tok_secret_replacement_99';
+  const dir2 = attempt(crypto.randomUUID(), { 'request.json': { service: 'notion', project: 'proj-a' } });
+  await proc.scan();
+  fs.writeFileSync(path.join(dir2, 'callback.json'), JSON.stringify({ value: secondToken }));
+  await proc.scan();
+  expect(await proc.getMcpAuth('notion', 'proj-a')).toEqual({ headers: { authorization: 'Bearer ' + secondToken } });
+
+  // Revoke deletes the stored token and sets loginRequired without any upstream request.
+  const revokeDir = attempt(crypto.randomUUID(), { 'request.json': { service: 'notion', project: 'proj-a' }, 'revoke.json': {} });
+  await proc.scan();
+  expect(readStatus(revokeDir).state).toBe('revoked');
+  expect(fs.existsSync(credentialFile)).toBe(false);
+  expect(proc.projectState('notion', 'proj-a')).toBe('loginRequired');
+  expect(await proc.getMcpAuth('notion', 'proj-a')).toBeNull();
+  expect(net.calls.length).toBe(0);
+});
+
+test('mode change: a credential stored under the other login mode is never sent and project is loginRequired', async () => {
+  const accountsDir = tempDir();
+  const net = network({ 'POST https://auth.example.com/token': { status: 200, body: { access_token: 'oauth-access-1', refresh_token: 'oauth-refresh-1', expires_in: 3600 } } });
+  let current = normalised();
+  const proc = createMcpOAuthProcessor({ accountsDir, getServices: () => new Map([['notion', current]]), request: net.request, log: () => {} });
+  const attempt = (id, files) => {
+    const dir = path.join(accountsDir, 'mcp', 'attempts', id);
+    fs.mkdirSync(dir, { recursive: true });
+    for (const [name, value] of Object.entries(files)) fs.writeFileSync(path.join(dir, name), JSON.stringify(value));
+    return dir;
+  };
+
+  // Connect as OAuth, then switch config to token.
+  const oauthDir = attempt(crypto.randomUUID(), { 'request.json': { service: 'notion', project: 'proj-a' } });
+  await proc.scan();
+  const state = new URL(JSON.parse(fs.readFileSync(path.join(oauthDir, 'status.json'), 'utf8')).authorizationUrl).searchParams.get('state');
+  fs.writeFileSync(path.join(oauthDir, 'callback.json'), JSON.stringify({ value: `${REDIRECT}?code=c&state=${state}` }));
+  await proc.scan();
+  expect(await proc.getMcpAuth('notion', 'proj-a')).toEqual({ headers: { authorization: 'Bearer oauth-access-1' } });
+
+  current = tokenService();
+  expect(proc.projectState('notion', 'proj-a')).toBe('loginRequired');
+  expect(await proc.getMcpAuth('notion', 'proj-a')).toBeNull();
+
+  // Connect as token, then switch config back to OAuth.
+  const tokenDir = attempt(crypto.randomUUID(), { 'request.json': { service: 'notion', project: 'proj-a' } });
+  await proc.scan();
+  fs.writeFileSync(path.join(tokenDir, 'callback.json'), JSON.stringify({ value: 'static-bearer-token-1' }));
+  await proc.scan();
+  expect(await proc.getMcpAuth('notion', 'proj-a')).toEqual({ headers: { authorization: 'Bearer static-bearer-token-1' } });
+
+  current = normalised();
+  expect(proc.projectState('notion', 'proj-a')).toBe('loginRequired');
+  expect(await proc.getMcpAuth('notion', 'proj-a')).toBeNull();
+});
+
+test('mode change during an awaited OAuth refresh returns null instead of an OAuth bearer and preserves any new token login', async () => {
+  const accountsDir = tempDir();
+  let gate;
+  let release;
+  let entered;
+  let refreshResponse = { status: 200, headers: {}, body: { access_token: 'oauth-access-2', refresh_token: 'oauth-refresh-2', expires_in: 3600 } };
+  const net = network({
+    'POST https://auth.example.com/token': { status: 200, body: { access_token: 'oauth-access-1', refresh_token: 'oauth-refresh-1', expires_in: 3600 } },
+  });
+  const request = async req => {
+    if (req.url === 'https://auth.example.com/token' && req.payload?.grant_type === 'refresh_token') {
+      entered();
+      await gate;
+      return refreshResponse;
+    }
+    return net.request(req);
+  };
+  let current = normalised({ projects: ['proj-a', 'proj-b'] });
+  const proc = createMcpOAuthProcessor({ accountsDir, getServices: () => new Map([['notion', current]]), request, log: () => {} });
+  const attempt = (id, files) => {
+    const dir = path.join(accountsDir, 'mcp', 'attempts', id);
+    fs.mkdirSync(dir, { recursive: true });
+    for (const [name, value] of Object.entries(files)) fs.writeFileSync(path.join(dir, name), JSON.stringify(value));
+    return dir;
+  };
+  const connectOAuth = async project => {
+    const dir = attempt(crypto.randomUUID(), { 'request.json': { service: 'notion', project } });
+    await proc.scan();
+    const state = new URL(JSON.parse(fs.readFileSync(path.join(dir, 'status.json'), 'utf8')).authorizationUrl).searchParams.get('state');
+    fs.writeFileSync(path.join(dir, 'callback.json'), JSON.stringify({ value: `${REDIRECT}?code=c&state=${state}` }));
+    await proc.scan();
+  };
+  const connectToken = async (project, token) => {
+    const dir = attempt(crypto.randomUUID(), { 'request.json': { service: 'notion', project } });
+    await proc.scan();
+    fs.writeFileSync(path.join(dir, 'callback.json'), JSON.stringify({ value: token }));
+    await proc.scan();
+  };
+
+  // 1. Refresh succeeds after the service switched to token mode -> returns null, project is loginRequired.
+  await connectOAuth('proj-a');
+  await connectOAuth('proj-b');
+  let arrived = new Promise(resolve => { entered = resolve; });
+  gate = new Promise(resolve => { release = resolve; });
+  const pendingOk = proc.getMcpAuth('notion', 'proj-a', { force: true });
+  await arrived;
+  current = tokenService({ projects: ['proj-a', 'proj-b'] });
+  release();
+  expect(await pendingOk).toBeNull();
+  expect(proc.projectState('notion', 'proj-a')).toBe('loginRequired');
+  expect(await proc.getMcpAuth('notion', 'proj-a')).toBeNull();
+
+  // 2. Refresh fails (while old OAuth token is still unexpired) after switching to token mode and saving a new token -> returns null and preserves the new token.
+  current = normalised({ projects: ['proj-a', 'proj-b'] });
+  refreshResponse = { status: 500, body: {} };
+  arrived = new Promise(resolve => { entered = resolve; });
+  gate = new Promise(resolve => { release = resolve; });
+  const pendingFail = proc.getMcpAuth('notion', 'proj-b', { force: true });
+  await arrived;
+  current = tokenService({ projects: ['proj-a', 'proj-b'] });
+  await connectToken('proj-b', 'fresh-static-token-123');
+  release();
+  expect(await pendingFail).toBeNull();
+  expect(proc.projectState('notion', 'proj-b')).toBe('connected');
+  expect(await proc.getMcpAuth('notion', 'proj-b')).toEqual({ headers: { authorization: 'Bearer fresh-static-token-123' } });
+});
+
+test('token service routing: forwards Bearer, listed in /.mcp-services, 401 disconnects with no retry until re-login, sandbox .login/.complete get 403 while .status works', async () => {
+  const t = {};
+  const clients = relayConfig({ notion: { auth: 'mcp-oauth', url: MCP, projects: ['proj-a', 'proj-b'], login: 'token' } });
+  const r = await routedRelay({ connect: false, clients, upstream: (...args) => t.up(...args) });
+  t.up = okJson(r);
+  try {
+    // Sandbox /.status works; /.login returns 403 token_login_admin_only and creates nothing.
+    expect(await getStatus(r)).toMatchObject({ service: 'notion', project: 'proj-a', state: 'loginRequired', logins: [] });
+    const sandboxLogin = await post(r, '/notion/.login');
+    expect(sandboxLogin.status).toBe(403);
+    expect(await sandboxLogin.json()).toEqual({ error: 'token_login_admin_only' });
+    expect(fs.readdirSync(path.join(r.accounts, 'mcp', 'attempts'))).toEqual([]);
+
+    // Admin starts an attempt; /.status shows awaitingCallback without authorizationUrl; sandbox /.login/<id>/complete gets 403 and writes nothing.
+    const adminId = crypto.randomUUID();
+    const adminDir = path.join(r.accounts, 'mcp', 'attempts', adminId);
+    fs.mkdirSync(adminDir, { recursive: true });
+    fs.writeFileSync(path.join(adminDir, 'request.json'), JSON.stringify({ service: 'notion', project: 'proj-a' }));
+    await r.relay.mcpOAuth.scan();
+    const status = await getStatus(r);
+    expect(status.logins).toEqual([expect.objectContaining({ id: adminId, state: 'awaitingCallback' })]);
+    expect(status.logins[0].authorizationUrl).toBeUndefined();
+
+    const sandboxComplete = await post(r, `/notion/.login/${adminId}/complete`, { value: 'sandbox-chosen-token' });
+    expect(sandboxComplete.status).toBe(403);
+    expect(await sandboxComplete.json()).toEqual({ error: 'token_login_admin_only' });
+    expect(fs.existsSync(path.join(adminDir, 'callback.json'))).toBe(false);
+
+    // Admin completes login; /.mcp-services lists it and forwarded call carries Bearer.
+    fs.writeFileSync(path.join(adminDir, 'callback.json'), JSON.stringify({ value: 'admin-bearer-token-1' }));
+    await r.relay.mcpOAuth.scan();
+    expect((await getStatus(r)).state).toBe('connected');
+    expect(await (await fetch(r.url('/.mcp-services'))).json()).toEqual({ services: [{ name: 'notion', url: 'http://api-relay:8080/notion' }] });
+    expect((await fetch(r.url('/notion'), { method: 'POST', body: '{}' })).status).toBe(200);
+    expect(r.seen.at(-1).headers.authorization).toBe('Bearer admin-bearer-token-1');
+
+    // Upstream 401: no refresh/retry, same 503 as OAuth refresh failure, project becomes loginRequired, later calls do not hit upstream.
+    const seenBefore401 = r.seen.length;
+    t.up = () => r.reply(401, { 'www-authenticate': 'Bearer' });
+    const rejected = await fetch(r.url('/notion'), { method: 'POST', body: '{}' });
+    expect(rejected.status).toBe(503);
+    expect(await rejected.json()).toEqual({ error: 'mcp_oauth_refresh_failed', service: 'notion', project: 'proj-a' });
+    expect(r.seen.length).toBe(seenBefore401 + 1);
+    expect((await getStatus(r)).state).toBe('loginRequired');
+    expect(await (await fetch(r.url('/.mcp-services'))).json()).toEqual({ services: [] });
+
+    t.up = okJson(r);
+    const after401 = await fetch(r.url('/notion'), { method: 'POST', body: '{}' });
+    expect(after401.status).toBe(503);
+    expect(await after401.json()).toEqual({ error: 'mcp_oauth_not_connected', service: 'notion', project: 'proj-a' });
+    expect(r.seen.length).toBe(seenBefore401 + 1);
+
+    // A new login reconnects and sends the new token.
+    const reloginDir = path.join(r.accounts, 'mcp', 'attempts', crypto.randomUUID());
+    fs.mkdirSync(reloginDir, { recursive: true });
+    fs.writeFileSync(path.join(reloginDir, 'request.json'), JSON.stringify({ service: 'notion', project: 'proj-a' }));
+    await r.relay.mcpOAuth.scan();
+    fs.writeFileSync(path.join(reloginDir, 'callback.json'), JSON.stringify({ value: 'admin-bearer-token-2' }));
+    await r.relay.mcpOAuth.scan();
+    expect((await fetch(r.url('/notion'), { method: 'POST', body: '{}' })).status).toBe(200);
+    expect(r.seen.at(-1).headers.authorization).toBe('Bearer admin-bearer-token-2');
+  } finally { r.close(); }
+});
+
+test('token 401 invalidation is bound to the rejected credential and preserves a newer login', async () => {
+  const t = {};
+  const clients = relayConfig({ notion: { auth: 'mcp-oauth', url: MCP, projects: ['proj-a'], login: 'token' } });
+  const r = await routedRelay({ connect: false, clients, upstream: (...args) => t.up(...args) });
+  const completeTokenLogin = async token => {
+    const dir = path.join(r.accounts, 'mcp', 'attempts', crypto.randomUUID());
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'request.json'), JSON.stringify({ service: 'notion', project: 'proj-a' }));
+    await r.relay.mcpOAuth.scan();
+    fs.writeFileSync(path.join(dir, 'callback.json'), JSON.stringify({ value: token }));
+    await r.relay.mcpOAuth.scan();
+  };
+  try {
+    await completeTokenLogin('token-alpha-12345');
+    let entered;
+    const arrived = new Promise(resolve => { entered = resolve; });
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    t.up = async (n, headers) => {
+      if (n === 1) {
+        expect(headers.authorization).toBe('Bearer token-alpha-12345');
+        entered();
+        await gate;
+        return r.reply(401, { 'www-authenticate': 'Bearer' });
+      }
+      return okJson(r)(n);
+    };
+
+    // Start a call with token A, replace the credential with token B while it is in flight, then deliver the delayed 401.
+    const inFlight = fetch(r.url('/notion'), { method: 'POST', body: '{}' });
+    await arrived;
+    await completeTokenLogin('token-bravo-67890');
+    release();
+
+    const delayed = await inFlight;
+    expect(delayed.status).toBe(503);
+    expect(await delayed.json()).toEqual({ error: 'mcp_oauth_refresh_failed', service: 'notion', project: 'proj-a' });
+    expect((await getStatus(r)).state).toBe('connected');
+    expect((await fetch(r.url('/notion'), { method: 'POST', body: '{}' })).status).toBe(200);
+    expect(r.seen.at(-1).headers.authorization).toBe('Bearer token-bravo-67890');
+
+    // Re-saving the same token string creates a new credential identity, so an older auth handle cannot invalidate it.
+    const olderAuth = await r.relay.mcpOAuth.getMcpAuth('notion', 'proj-a');
+    await completeTokenLogin('token-bravo-67890');
+    expect(await r.relay.mcpOAuth.getMcpAuth('notion', 'proj-a', { force: true, rejected: olderAuth })).toBeNull();
+    expect(r.relay.mcpOAuth.projectState('notion', 'proj-a')).toBe('connected');
+    expect(await r.relay.mcpOAuth.getMcpAuth('notion', 'proj-a')).toEqual({ headers: { authorization: 'Bearer token-bravo-67890' } });
+  } finally { r.close(); }
 });

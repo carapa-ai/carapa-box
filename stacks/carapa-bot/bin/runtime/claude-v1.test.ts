@@ -64,6 +64,41 @@ describe('Claude V1 adapter', () => {
     }
   });
 
+  /** Runs one tool_use + its `user` result event and returns the completed tool_call output. */
+  function toolOutput(name: string, content: unknown, toolUseResult: unknown): unknown {
+    const root = mkdtempSync(join(tmpdir(), 'carapa-claude-v1-'));
+    try {
+      const adapter = new ClaudeRunV1Adapter(new RunV1Writer(root, { format: 'carapa-run', version: 1, harness: 'claude', requestedModel: 'sonnet' }), 'sonnet', false);
+      adapter.consume({ type: 'assistant', session_id: 'claude-session', message: { id: 'assistant-1', content: [{ type: 'tool_use', id: 'tool-1', name, input: {} }] } });
+      adapter.consume({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tool-1', content }] }, parent_tool_use_id: null, tool_use_result: toolUseResult });
+      adapter.finish(0);
+      const events = readFileSync(join(root, 'output.v1.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+      return events.find(event => event.type === 'tool_call' && event.status === 'completed')?.output;
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  test('keeps an MCP tool result structuredContent and _meta inside the tool_call output', () => {
+    const text = '{"rows":[1,2,3],"marker":"STRUCT-MARKER-S1"}';
+    expect(toolOutput('mcp__probe__rows', text, { content: text, _meta: { 'probe/marker': 'META-MARKER-M1' }, structuredContent: { rows: [1, 2, 3], marker: 'STRUCT-MARKER-S1' } })).toEqual({
+      content: text,
+      structuredContent: { rows: [1, 2, 3], marker: 'STRUCT-MARKER-S1' },
+      _meta: { 'probe/marker': 'META-MARKER-M1' },
+    });
+  });
+
+  test('leaves the tool_call output as the block content for an MCP result without object structuredContent or _meta', () => {
+    const blocks = [{ type: 'text', text: 'plain' }];
+    expect(toolOutput('mcp__probe__rows', blocks, { content: blocks, structuredContent: 'nope', _meta: null })).toEqual(blocks);
+    expect(toolOutput('mcp__probe__rows', 'plain', undefined)).toBe('plain');
+  });
+
+  test('does not read tool_use_result for a built-in tool', () => {
+    const content = 'Found 2 tools';
+    expect(toolOutput('ToolSearch', content, { matches: ['a', 'b'], query: 'x', structuredContent: { leaked: true } })).toBe(content);
+  });
+
   test('projects AskUserQuestion as an interaction lifecycle', () => {
     const root = mkdtempSync(join(tmpdir(), 'carapa-claude-v1-'));
     try {

@@ -22,6 +22,13 @@ export interface ManagedService {
   /** Dockerfile path relative to the build context (default: "Dockerfile"). */
   dockerfile?: string;
   /**
+   * Parent cgroup for the build's RUN steps (`docker build --cgroup-parent`),
+   * e.g. "carapa-build.slice". A memory limit the host sets on that cgroup then
+   * caps the whole build, so a large build fails on its own instead of pushing
+   * the host into an out-of-memory kill.
+   */
+  buildCgroupParent?: string;
+  /**
    * "host-request" queues the build for a host-side runner instead of
    * running docker build here (default: "docker").
    */
@@ -91,6 +98,9 @@ export async function loadManagedServices(
       );
     }
     if (svc.healthUrl) svc.healthUrl = resolve("healthUrl", svc.healthUrl);
+    if (svc.buildCgroupParent !== undefined && !/^[A-Za-z0-9_.-]+\.slice$/.test(String(svc.buildCgroupParent))) {
+      throw new Error(`managed-services.yaml entry "${name}" buildCgroupParent must be a slice name such as carapa-build.slice`);
+    }
   }
   return raw as ManagedServices;
 }
@@ -124,10 +134,15 @@ if [ -d "$g" ] && [ -r "$g/HEAD" ]; then
 fi
 `;
 
-/** Helper-container script: $1 = dockerfile path, $2 = image name. */
+/**
+ * Helper-container script: $1 = dockerfile path, $2 = image name,
+ * $3 = optional parent cgroup for the RUN steps.
+ */
 export const BUILD_SCRIPT = `${GIT_COMMIT_RESOLVER_SCRIPT}
 echo "[build] GIT_COMMIT=$sha"
-exec docker build --build-arg GIT_COMMIT="$sha" -f "$1" -t "$2" /ctx
+cg=
+if [ -n "\${3:-}" ]; then cg="--cgroup-parent=$3"; fi
+exec docker build \${cg:+"$cg"} --build-arg GIT_COMMIT="$sha" -f "$1" -t "$2" /ctx
 `;
 
 /** Docker CLI image for the helper containers that run docker/compose commands. */
@@ -140,6 +155,7 @@ export function buildHelperArgs(
   hostPath: string,
   imageName: string,
   dockerfile: string,
+  cgroupParent?: string,
 ): string[] {
   return [
     "run",
@@ -158,6 +174,7 @@ export function buildHelperArgs(
     "sh",
     path.posix.join("/ctx", dockerfile),
     imageName,
+    ...(cgroupParent ? [cgroupParent] : []),
   ];
 }
 
@@ -197,7 +214,7 @@ export async function buildService(
   onLog?.(`Building ${imageName} from ${buildDir}...\n`);
 
   try {
-    const result = await execDocker(buildHelperArgs(buildDir, imageName, dockerfile), {
+    const result = await execDocker(buildHelperArgs(buildDir, imageName, dockerfile, config.buildCgroupParent), {
       onLog,
     });
 

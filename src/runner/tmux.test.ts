@@ -254,7 +254,8 @@ describe("native runner tmux tab", () => {
         client.close();
     }, 60_000);
 
-    it("starts the pane shell without an intermediate shell that reads the agent home's startup files", async () => {
+    // Needs a real tmux binary; hosts without one skip it.
+    it.skipIf(findTmux() === undefined)("starts the pane shell without an intermediate shell that reads the agent home's startup files", async () => {
         // Real tmux. A SHELL that sources $HOME/.zshenv before running, as zsh -c does: the agent plants that file.
         const realTmux = findTmux();
         expect(realTmux).toBeDefined();

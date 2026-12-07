@@ -210,11 +210,14 @@ configure_omp_models() {
   temporary="$(mktemp "${config_dir}/.models.yml.tmp.XXXXXX")"
   if [ -e "$models_file" ]; then
     if jq -e 'type == "object" and ((.providers // {}) | type == "object")' "$models_file" >/dev/null 2>&1; then
-      jq -s '
+      if ! jq -s '
         .[0] as $current
         | .[1] as $managed
         | $current + {providers: (($current.providers // {}) + $managed.providers)}
-      ' "$models_file" "$template" > "$temporary"
+      ' "$models_file" "$template" > "$temporary"; then
+        rm -f "$temporary"
+        return 1
+      fi
     else
       backup="$(mktemp "${models_file}.pre-carapa.XXXXXX")"
       cp "$models_file" "$backup"
@@ -245,7 +248,10 @@ configure_omp_settings() {
   temporary="$(mktemp "${config_dir}/.config.yml.tmp.XXXXXX")"
   if [ -e "$settings_file" ]; then
     if jq -e 'type == "object"' "$settings_file" >/dev/null 2>&1; then
-      jq -s '.[0] * .[1]' "$settings_file" "$template" > "$temporary"
+      if ! jq -s '.[0] * .[1]' "$settings_file" "$template" > "$temporary"; then
+        rm -f "$temporary"
+        return 1
+      fi
     else
       backup="$(mktemp "${settings_file}.pre-carapa.XXXXXX")"
       cp "$settings_file" "$backup"
@@ -278,11 +284,14 @@ configure_omp_lsp() {
     if jq -e 'type == "object" and ((.servers // {}) | type == "object")' "$lsp_file" >/dev/null 2>&1; then
       # Preserve user-defined servers and global LSP options while replacing
       # the Carapa-managed definitions with the image-tested versions.
-      jq -s '
+      if ! jq -s '
         .[0] as $current
         | .[1] as $managed
         | $current + {servers: (($current.servers // {}) + $managed.servers)}
-      ' "$lsp_file" "$template" > "$temporary"
+      ' "$lsp_file" "$template" > "$temporary"; then
+        rm -f "$temporary"
+        return 1
+      fi
     else
       backup="$(mktemp "${lsp_file}.pre-carapa.XXXXXX")"
       cp "$lsp_file" "$backup"
@@ -297,16 +306,22 @@ configure_omp_lsp() {
   mv "$temporary" "$lsp_file"
 }
 
-configure_pi_models
+configure_pi_models ||
+  echo "WARNING: could not configure Pi models from ${PI_MODELS_TEMPLATE:-/usr/local/share/carapa/pi-models.json}; keeping the existing file" >&2
 configure_pi_settings ||
   echo "WARNING: could not configure Pi settings; continuing with the existing file" >&2
 drop_pi_harness_adapter_package ||
   echo "WARNING: could not clean Pi packages in $HOME/.pi/agent/settings.json; continuing" >&2
-configure_prime_models
-configure_prime_settings
-configure_omp_models
-configure_omp_settings
-configure_omp_lsp
+configure_prime_models ||
+  echo "WARNING: could not configure Prime Agent models from ${PRIME_AGENT_MODELS_TEMPLATE:-/usr/local/share/carapa/prime-models.json}; keeping the existing file" >&2
+configure_prime_settings ||
+  echo "WARNING: could not configure Prime Agent settings from ${PRIME_AGENT_SETTINGS_TEMPLATE:-/usr/local/share/carapa/prime-settings.json}; keeping the existing file" >&2
+configure_omp_models ||
+  echo "WARNING: could not configure OMP models from ${OMP_MODELS_TEMPLATE:-/usr/local/share/carapa/omp-models.json}; keeping the existing file" >&2
+configure_omp_settings ||
+  echo "WARNING: could not configure OMP settings from ${OMP_SETTINGS_TEMPLATE:-/usr/local/share/carapa/omp-settings.json}; keeping the existing file" >&2
+configure_omp_lsp ||
+  echo "WARNING: could not configure OMP LSP from ${OMP_LSP_TEMPLATE:-/usr/local/share/carapa/omp-lsp.json}; keeping the existing file" >&2
 start_rootless_sshd
 
 # Optional mounted CA: extend the public system roots without modifying the

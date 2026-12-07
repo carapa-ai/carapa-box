@@ -37,21 +37,14 @@ function replaceFile(file, content) {
   fs.renameSync(file + '.next', file);
 }
 
-// Bun's default 5s test deadline is shorter than the waits below (each `until` allows
-// 10s) and than a loaded host needs to boot and swap three Node workers.
-test('SIGHUP loads new code without refusing connections; the old worker finishes its stream', { timeout: 60_000 }, async () => {
+// Starts the real relay (supervisor + worker) from a copy of the code directory with a fake
+// upstream behind /slow/*; `handler` answers its requests. `env` adds relay environment.
+async function startRelay(handler, env = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'api-relay-reload-'));
   const codeDir = path.join(root, 'api-relay');
   fs.cpSync(new URL('./api-relay/', import.meta.url), codeDir, { recursive: true });
 
-  let release;
-  const released = new Promise(resolve => { release = resolve; });
-  const upstream = http.createServer(async (req, res) => {
-    res.writeHead(200, { 'content-type': 'text/plain' });
-    res.write('one;');
-    await released;
-    res.end('two;');
-  });
+  const upstream = http.createServer(handler);
   upstream.listen(0, '127.0.0.1');
   await once(upstream, 'listening');
   fs.mkdirSync(path.join(root, 'relay-clients'));
@@ -62,13 +55,12 @@ test('SIGHUP loads new code without refusing connections; the old worker finishe
 
   const port = await freePort();
   const child = spawn('node', [path.join(codeDir, 'api-relay.mjs')], {
-    env: { PATH: process.env.PATH, HTTP_PROXY: 'http://127.0.0.1:1', SNI_BRIDGE_PORT: '0', RELAY_PORT: String(port) },
+    env: { PATH: process.env.PATH, HTTP_PROXY: 'http://127.0.0.1:1', SNI_BRIDGE_PORT: '0', RELAY_PORT: String(port), ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let out = '';
   child.stdout.on('data', d => { out += d; });
   child.stderr.on('data', d => { out += d; });
-  const exited = once(child, 'exit');
   const status = () => inflight(port);
   const until = async (check, what) => {
     for (let i = 0; i < 200; i++) {
@@ -77,6 +69,29 @@ test('SIGHUP loads new code without refusing connections; the old worker finishe
     }
     throw new Error(`timed out waiting for ${what}\n${out}`);
   };
+  return {
+    port, child, codeDir, status, until, out: () => out, exited: once(child, 'exit'),
+    cleanup() {
+      child.kill('SIGKILL');
+      upstream.closeAllConnections();
+      upstream.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
+
+// Bun's default 5s test deadline is shorter than the waits below (each `until` allows
+// 10s) and than a loaded host needs to boot and swap three Node workers.
+test('SIGHUP loads new code without refusing connections; the old worker finishes its stream', { timeout: 60_000 }, async () => {
+  let release;
+  const released = new Promise(resolve => { release = resolve; });
+  const relay = await startRelay(async (req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.write('one;');
+    await released;
+    res.end('two;');
+  });
+  const { port, child, codeDir, status, until, exited } = relay;
 
   let polling = true;
   try {
@@ -105,7 +120,7 @@ test('SIGHUP loads new code without refusing connections; the old worker finishe
     // Code that cannot start never replaces the serving worker.
     replaceFile(path.join(codeDir, 'websocket-upgrade.mjs'), 'export const broken = ;');
     child.kill('SIGHUP');
-    await until(async () => /new worker failed to start \(reload\)/.test(out), 'the failed reload');
+    await until(async () => /new worker failed to start \(reload\)/.test(relay.out()), 'the failed reload');
     assert.equal((await status()).codeHash, secondHash);
 
     polling = false;
@@ -117,9 +132,50 @@ test('SIGHUP loads new code without refusing connections; the old worker finishe
     assert.equal(code, 0);
   } finally {
     polling = false;
-    child.kill('SIGKILL');
-    upstream.closeAllConnections();
-    upstream.close();
-    fs.rmSync(root, { recursive: true, force: true });
+    relay.cleanup();
+  }
+});
+
+// The stop cap (RELAY_STOP_DRAIN_TIMEOUT_MS) must not shorten a reload drain: the new worker serves
+// meanwhile. A later SIGTERM cuts the serving worker's hung request at the stop cap, while the
+// worker the reload replaced keeps its own, longer cap and finishes its stream.
+test('a reload drain keeps RELAY_DRAIN_TIMEOUT_MS; SIGTERM cuts the serving worker at RELAY_STOP_DRAIN_TIMEOUT_MS', { timeout: 60_000 }, async () => {
+  let release;
+  const released = new Promise(resolve => { release = resolve; });
+  const relay = await startRelay(async (req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.write('one;');
+    if (req.url.endsWith('/old')) { await released; res.end('two;'); }
+  }, { RELAY_STOP_DRAIN_TIMEOUT_MS: '400', RELAY_DRAIN_TIMEOUT_MS: '60000' });
+  const { port, child, codeDir, status, until, exited } = relay;
+
+  try {
+    await until(async () => (await status()).codeHash, 'the first worker');
+    const firstHash = (await status()).codeHash;
+    const old = await startStream(port, '/slow/old');
+
+    replaceFile(path.join(codeDir, 'api-relay.mjs'), fs.readFileSync(path.join(codeDir, 'api-relay.mjs'), 'utf8') + '\n// v2\n');
+    child.kill('SIGHUP');
+    await until(async () => (await status()).codeHash !== firstHash, 'the reloaded worker');
+    const serving = await startStream(port, '/slow/new');
+
+    // Well past the stop cap, the replaced worker still holds its stream.
+    const pending = Symbol('pending');
+    await sleep(900);
+    assert.equal(await Promise.race([old.done, sleep(50).then(() => pending)]), pending, 'reload drain was cut by the stop cap');
+
+    child.kill('SIGTERM');
+    const t0 = Date.now();
+    assert.match(await serving.done, /^one;\[(close|error)\]$/, 'the hung request was not cut');
+    assert.ok(Date.now() - t0 < 5000, 'SIGTERM did not cut the serving worker at the stop cap');
+    assert.equal(await Promise.race([old.done, sleep(300).then(() => pending)]), pending, 'SIGTERM cut the replaced worker');
+    assert.match(relay.out(), /\[drain\] timeout after 400ms, inflight=1/);
+
+    release();
+    assert.equal(await old.done, 'one;two;');
+    const [code] = await exited;
+    assert.equal(code, 0);
+  } finally {
+    relay.cleanup();
   }
 });

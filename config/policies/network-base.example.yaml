@@ -23,6 +23,12 @@
 #   - 3000
 #   - 3100
 
+# all_published_hosts_projects lists projects (compose project names) whose sandboxes
+# may open every project's published hostnames over HTTPS, e.g. a main agent that
+# checks the other projects' sites. Every other project reaches only its own names.
+# all_published_hosts_projects:
+#   - carapa-brain-main
+
 allowed_domains:
   # CarapaBox services
   - .carapa.ai

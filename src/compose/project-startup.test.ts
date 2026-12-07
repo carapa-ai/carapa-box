@@ -1,9 +1,11 @@
-import { afterAll, expect, test } from 'bun:test';
+import { afterAll, expect, spyOn, test } from 'bun:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { recordProjectStartup, resumeAllProjectStartups, runProjectAfterStart } from './project-startup.js';
+import { recordProjectStartup, resumeAllProjectStartups, resumeProjectStartup, runProjectAfterStart } from './project-startup.js';
 import type { execDocker } from '../utils.js';
+import { recordContainerEvent } from './container-exits.js';
+import { logger } from '../logger.js';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'carapa-project-startup-'));
 afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -97,4 +99,37 @@ test('reruns the hook only after a Docker-initiated restart of a recorded sandbo
     await resumeAllProjectStartups(deps);
     await resumeAllProjectStartups(deps);
     expect(starts()).toBe(1);
+});
+
+test('the restart log names the memory kill that Docker already forgot', async () => {
+    const f = fixture('oom-resume', 'echo started >> starts\n');
+    let startedAt = '2026-11-25T07:00:00.000000000Z';
+    const run = f.deps.execDocker;
+    const deps = {
+        ...f.deps,
+        directory: path.join(root, 'oom-records'),
+        execDocker: (async (args, options) => {
+            if (args[0] === 'inspect') {
+                return { status: 0, stdout: args.includes('{{.HostConfig.Memory}}') ? `${10 * 1024 ** 3}\n` : `${startedAt}\n`, stderr: '' };
+            }
+            return run(args, options);
+        }) as typeof execDocker,
+    };
+    await recordProjectStartup('stack-project', 'web', deps);
+
+    const diedAt = Date.parse('2026-11-25T07:18:34.000Z');
+    const event = (action: string, exitCode: string, ms: number) => ({
+        action, id: 'container-id', name: 'stack-project-web-1', project: 'stack-project', service: 'web', exitCode, timeMs: ms,
+    });
+    recordContainerEvent(event('oom', '', diedAt - 20));
+    recordContainerEvent(event('die', '137', diedAt));
+    startedAt = '2026-11-25T07:18:36.000000000Z';
+    const info = spyOn(logger, 'info');
+    try {
+        await resumeProjectStartup('stack-project', deps);
+        const messages = info.mock.calls.map(call => String(call.at(-1)));
+        expect(messages).toContain('[project after-start] Container restarted outside sandbox_start after being killed for exceeding its memory limit (10 GB), exit 137 at 2026-11-25T07:18:34.000Z; rerunning project hook');
+    } finally {
+        info.mockRestore();
+    }
 });

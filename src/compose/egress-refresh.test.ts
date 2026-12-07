@@ -7,7 +7,7 @@ import { relayCodeHash } from '../../egress-proxy/api-relay/api-relay.mjs';
 import {
     EGRESS_DEFINITION_LABEL, EGRESS_HASH_LABEL, RELAY_CODE_DIR, computeEgressHashes, egressAutoRecreateEnabled, egressDefinitionHash,
     parseEgressStatus, parseRecordedDefinitionHashes, parseRecordedHashes,
-    refreshEgressServices, servicesWithoutRunningContainer, startMissingEgressServices,
+    egressRecreateArgs, refreshEgressServices, servicesWithoutRunningContainer, startMissingEgressServices,
     type EgressRefreshDeps,
 } from './egress-refresh.js';
 
@@ -93,13 +93,27 @@ describe('api-relay in-place reload', () => {
         expect(logs).toEqual(['[EGRESS] api-relay did not load the new code within 60s; the previous code keeps serving (see its log)']);
     });
 
-    test('a relay without a code hash gets no SIGHUP, which would kill a relay without the supervisor', async () => {
-        for (const status of [async () => ({ inflight: 1 }), async () => null]) {
-            const { deps, calls, logs } = harness({ status });
-            expect(await refreshEgressServices(deps)).toEqual([]);
-            expect(calls).toEqual([]);
-            expect(logs[0]).toContain('api-relay reports no code hash');
-        }
+    test('a relay without a code hash is recreated, never sent SIGHUP (it would kill a relay without the supervisor)', async () => {
+        const { deps, calls, logs } = harness({ ...clock(), status: async () => ({ inflight: 0 }) });
+        expect(await refreshEgressServices(deps)).toEqual(['api-relay']);
+        expect(calls).toEqual(['recreate:api-relay', 'reconnect']);
+        expect(logs).toEqual(['[EGRESS] recreated api-relay (it reports no code hash, so it cannot reload in place)']);
+    });
+
+    test('an unreadable relay status only logs: no docker command', async () => {
+        const { deps, calls, logs } = harness({ status: async () => null });
+        expect(await refreshEgressServices(deps)).toEqual([]);
+        expect(calls).toEqual([]);
+        expect(logs).toEqual(['[EGRESS] api-relay status unreadable (unreachable); not reloading']);
+    });
+
+    test('a busy relay without a code hash is recreated after the 2 minute relay limit, not EGRESS_IDLE_WAIT_MS', async () => {
+        const c = clock();
+        const { deps, calls, logs } = harness({ ...c, idleWaitMs: 1_800_000, status: async () => ({ inflight: 4 }) });
+        expect(await refreshEgressServices(deps)).toEqual(['api-relay']);
+        expect(calls).toEqual(['recreate:api-relay', 'reconnect']);
+        expect(c.now()).toBe(120_000);
+        expect(logs).toContain('[EGRESS] api-relay still busy after 2m; recreating, its SIGTERM drain will finish the open requests');
     });
 });
 
@@ -119,6 +133,19 @@ describe('compose definition changes', () => {
         // The definition is hashed with the code hashes the containers were created with.
         expect(lookups[0]).toEqual({ EGRESS_CODE_HASH_API_RELAY: 'stale-label', EGRESS_CODE_HASH_LLAMA_PROXY: 'new-l' });
         expect(logs).toEqual(['[EGRESS] recreated api-relay (compose definition changed)']);
+    });
+
+    test('a changed api-relay definition waits at most 2 minutes for idle even when EGRESS_IDLE_WAIT_MS is longer', async () => {
+        const c = clock();
+        const { deps, calls } = harness({
+            ...c,
+            idleWaitMs: 1_800_000,
+            status: async () => ({ inflight: 2, codeHash: 'new-a' }),
+            definitionHash: async service => (service === 'api-relay' ? 'def-a2' : service === 'squid' ? 'def-s' : 'def-l'),
+        });
+        expect(await refreshEgressServices(deps)).toEqual(['api-relay']);
+        expect(calls).toEqual(['recreate:api-relay', 'reconnect']);
+        expect(c.now()).toBe(120_000);
     });
 
     test('a changed squid definition recreates squid without waiting', async () => {
@@ -370,4 +397,14 @@ test('the relay imports only from its code directory, which each compose file mo
         expect(fs.readFileSync(path.join(dir, compose), 'utf8')).toContain(`/${RELAY_CODE_DIR}:/app/${RELAY_CODE_DIR}:ro`);
     }
     expect(fs.readFileSync(path.join(dir, '..', 'Dockerfile'), 'utf8')).toContain(`COPY egress-proxy/${RELAY_CODE_DIR}/ ./egress-proxy/${RELAY_CODE_DIR}/`);
+});
+
+describe('egressRecreateArgs', () => {
+    test('api-relay is stopped within 75 s even when its container was created with a 16 minute grace', () => {
+        expect(egressRecreateArgs('api-relay')).toEqual(['up', '-d', '--force-recreate', '--no-deps', '--timeout', '75', 'api-relay']);
+    });
+
+    test('other services keep the recorded stop grace', () => {
+        expect(egressRecreateArgs('llama-proxy')).toEqual(['up', '-d', '--force-recreate', '--no-deps', 'llama-proxy']);
+    });
 });

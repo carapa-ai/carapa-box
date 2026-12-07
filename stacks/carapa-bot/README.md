@@ -4,10 +4,11 @@ Isolated agent execution container for CarapaBoard. Runs coding harnesses inside
 
 ## Public image and harness setup
 
-The public image is **`carapa-bot:0.1.0`**. Set `CARAPA_BOT_IMAGE` to a versioned
-Docker Hub name such as `<namespace>/carapa-bot:0.1.0`, or an image digest.
-`<namespace>` is a placeholder for your own registry namespace; no prebuilt image is published, and
-the default path is the local build (`./build.sh`, or `stacks/rebuild-agents.sh`).
+The public image is **`carapa-bot:<version>`**, where `<version>` is the content of
+[`VERSION`](VERSION). Set `CARAPA_BOT_IMAGE` to a versioned Docker Hub name such as
+`carapaai/carapa-bot:<version>` (released versions, amd64 only), `<namespace>/carapa-bot:<version>`
+for your own registry, or an image digest. The default path is the local build
+(`./build.sh`, or `stacks/rebuild-agents.sh`).
 `carapa-bot-agent:latest` is reserved for the separate personalized stack.
 
 The image contains the system runtime, Node, Bun, Python, Chromium, all `bin/`
@@ -15,11 +16,11 @@ control commands/adapters, and the installer. It contains **no harness packages,
 credentials, or deployment CA certificate**. `.dockerignore` limits build inputs.
 The standard Compose definition pulls no images and mounts no host `bin/`.
 
-Bun is pinned to `1.4.4` (`BUN_VERSION` in the `bun-build` stage of `Dockerfile`). The
-build downloads the official release zip for the build architecture, verifies it against
-the sha256 ARGs in the Dockerfile, and fails if `/opt/bun/bin/bun --version` differs. To
-bump it, change `BUN_VERSION` and both `BUN_SHA256_AMD64` / `BUN_SHA256_ARM64` values
-(from the release's `SHASUMS256.txt`: `bun-linux-x64.zip`, `bun-linux-aarch64.zip`).
+Bun follows its newest release. `build.sh` looks it up and passes it as the
+`BUN_VERSION` build argument, so a new release rebuilds that layer; if the lookup fails,
+it asks for the version already in the image. A build without the argument downloads the
+newest release unless Docker has that layer cached. The download is checked against the
+release's own `SHASUMS256.txt`.
 
 ### License
 
@@ -41,9 +42,9 @@ On the Docker operator host, from this directory:
 cp .env.example .env
 # Configure workspace/home/group/IPC paths for your CarapaBox installation.
 # Set CARAPA_BOT_IMAGE in .env when using a registry namespace.
-# Only if the image is in your own registry (<namespace> is a placeholder for your namespace).
+# Only when using a published image (carapaai, or your own <namespace>).
 # Otherwise skip the pull and build locally with ./build.sh.
-docker pull <namespace>/carapa-bot:0.1.0
+docker pull carapaai/carapa-bot:"$(cat VERSION)"
 python3 harness.py install codex
 # Start the stack through CarapaBox after installation succeeds.
 ```
@@ -53,7 +54,9 @@ the pull with `./build.sh`. DHI credentials are needed by the builder; consumers
 pulling the completed public image from Docker Hub do not need DHI access.
 The build prints a Trivy/Scout HIGH/CRITICAL report without failing on findings, and
 fails if no scanner is installed. Review the report before publishing.
-`--no-cache` refreshes runtime packages; `--no-scan` explicitly skips the scan for
+The first build on each UTC day upgrades OS packages again; `--no-cache` forces
+that sooner. Hand-pinned versions, such as npm's patched bundled dependencies, change
+only when the Dockerfile does. `--no-scan` explicitly skips the scan for
 development. The build never installs or
 updates harnesses. `VERSION` supplies the OCI version label; bump it and the
 Compose/config defaults together for a runtime release. The runtime CVE scan does
@@ -210,8 +213,8 @@ wrapper changes, with no upstream harness or egress-proxy modifications.
 python3 test/build.test.py
 python3 test/harness.test.py
 # Requires local Docker and upstream network access; removes its temporary volumes.
-python3 test/docker-smoke.py --image carapa-bot:0.1.0 --harness codex
-python3 test/docker-smoke.py --image carapa-bot:0.1.0 --harness hermes
+python3 test/docker-smoke.py --image carapa-bot:"$(cat VERSION)" --harness codex
+python3 test/docker-smoke.py --image carapa-bot:"$(cat VERSION)" --harness hermes
 ```
 
 The Docker smoke test checks embedded commands, optional package installation,
@@ -225,15 +228,11 @@ Image pushes do not update that text automatically. Keep its licensing statement
 when editing the listing. If the repository license changes, refresh this stack's
 `LICENSE` copy from `../../LICENSE` before building.
 
-Build and validate a versioned image before pushing it:
-
-`<namespace>` below is a placeholder for your own registry namespace.
-
-```sh
-CARAPA_BOT_IMAGE=<namespace>/carapa-bot:0.1.0 ./build.sh
-# After release review and Docker Hub authentication:
-docker push <namespace>/carapa-bot:0.1.0
-```
+Build and validate the local `carapa-bot:<version>` image with `./build.sh`, then
+publish it together with the other CarapaBox images using
+`scripts/publish-images.sh` (`carapa-bot` is always published with its `VERSION` tag
+and never `:latest`). See [the image publishing guide](../../docs/publishing-images.md)
+for the full release procedure.
 
 Docker permits redistribution of its DHI Community material under
 [Apache 2.0](https://docs.docker.com/dhi/). CarapaBot's own software remains under
@@ -251,7 +250,7 @@ installer support changes. Compatible upstream harness updates only replace a
 volume. No personalized shared component images, cache builder or host storage
 layout is required. The default public runtime uses the pinned Debian/glibc
 Dockerfile. An optional DHI Alpine/musl runtime is built with `./build.sh --alpine`
-as `carapa-bot:0.1.0-alpine`; see [Alpine setup and verification](ALPINE.md).
+as `carapa-bot:<version>-alpine`; see [Alpine setup and verification](ALPINE.md).
 It requires a fresh, compatible harness selection and does not replace the
 default Debian image or existing containers.
 
@@ -269,6 +268,9 @@ default Debian image or existing containers.
 | `harness/` | Image-owned package installation and offline validation |
 | `before-start.sh`, `check-harness.mjs` | Read-only controller validation; prepare Git workspace when requested |
 | `bin/` | Embedded control commands and Bun runtime adapters |
+| `pi-models.json`, `prime-models.json`, `omp-models.json` | Example model lists for Pi, Prime Agent and Oh My Pi; not in the image (see below) |
+
+The model lists name a deployment's own relays and local models, so the image does not carry them. To give the harnesses a list, mount it read-only over `/usr/local/share/carapa/<name>`. At container start the entrypoint merges the mounted list's providers into the agent home (a mounted provider replaces the one of the same name; other providers stay). Without a mount, the agent home's lists are left as they are. The entrypoint reads the list only at container start, so a change takes effect at the next start. A single-file mount also keeps the file the container started with, if an editor or `git checkout` replaces it.
 
 ## How Agent Runs Work
 
@@ -352,6 +354,12 @@ login, the shared `~/.cursor/cli-config.json` settings with
 `network.useHttp1ForAgent` forced on, and links to the rest of `~/.config`.
 `CURSOR_API_ENDPOINT` points at the relay's `cursor` route, which answers the
 CLI's telemetry (analytics, metrics, OpenTelemetry) itself; HTTP/1.1 keeps agent traffic on that endpoint.
+A `cursor/ask_question` request is published as a question form (`interaction` event) and left
+unanswered until Board sends the user's `answerUserInput`; each chosen label is replied as its option id
+(`allowMultiple` questions take several, there is no free text). An answer that fits no offered option, or
+names no open question, gets the control failure response and the question stays open. The turn deadline
+does not run while a question is open; an interrupt cancels it (`interaction` `cancelled`). A request the
+adapter cannot show is skipped. `cursor/create_plan` is still accepted automatically.
 
 Typing `grok`, `muse`, `vibe`, `agent` or `cursor-agent` in a sandbox terminal runs the
 `bin/` wrapper of the same name: it applies the harness's relay login and
@@ -448,10 +456,32 @@ the turn; Board must not automatically retry ACP with an empty session.
 
 This initial adapter supports text prompts, prepended `systemPrompt` instructions,
 explicit model selection, ordinary tool events/usage, and interrupt controls.
+Before each run, it renders eligible `.agent/rules` from the home, project group,
+and workspace layers (with deeper same-named rules replacing shallower ones and
+`model_decision` rules listed as an index) into a git-excluded `GEMINI.md` in the
+working directory so the CLI loads them natively. A `GEMINI.md` that CarapaBot
+did not generate, including a link to `AGENTS.md`, is left as it is, and the run
+starts without the generated rules.
 It selects native `yolo` mode, grants only offered `allow_once` permissions, and
-fails explicitly on native `interaction_*` questions rather than guessing an
-answer. Attachments, question-answer UI, and rich subagent visualization are not
-implemented. Board Plan mode is rejected; the native `/plan` command can be sent
+fails explicitly on native `interaction_*` permission questions rather than
+guessing an answer (the frame that carries their question text and choices is not
+confirmed, so they cannot be shown as a form yet). `initialize` declares form
+elicitation, so the CLI asks questions with an `elicitation/create` form request:
+it is published as a question form (`interaction` event), the turn stays open, and
+the Board answer is sent back as `accept` (an interrupt as `cancel`). The CLI sends
+the native `ask_question` tool call together with the form request, before or
+after it; one form is published for the two, and the tool call gets no
+`interaction` or `tool_call` event of its own. The assistant text after the answer
+is streamed as it arrives. A question
+takes a written answer only when the form has a write-in field for it
+(`<question key>_other` or `_write_in`, not yet confirmed against a captured
+frame). A form the adapter cannot map with certainty (URL mode, an unknown
+property type, a required write-in field) gets a JSON-RPC error, and the CLI asks
+in chat instead: the native `ask_question` tool is published as a question form
+(when the turn ends, if no form request has come) and answered by the next prompt, because the CLI ends the turn after asking, so no
+`tool_call` event is published for it and the CLI's own text list of the questions
+is dropped. Attachments and rich subagent visualization are
+not implemented. Board Plan mode is rejected; the native `/plan` command can be sent
 as prompt text. File/terminal client capabilities remain off, so native tools
 execute inside the agent container, not in Board.
 
@@ -623,6 +653,7 @@ are not loaded; agent-home rules still are.
 | -------------- | ----------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
 | `carapa-board` | `http://api-relay:8080/mcp-relay/mcp/carapa-board`    | Each harness's user-level config under `AGENT_HOME`; the ACP runner adds it to every session     |
 | `carapa-mail`  | `http://api-relay:8080/carapa-mail/mcp`               | The runtime, per run, when the project enables Carapa-Mail in Board                              |
+| relay MCP services | `http://api-relay:8080/<name>` (from `GET /.mcp-services`) | The runtime, per run (Claude, Codex, ACP, Pi, OpenCode): the project's connected OAuth services and MCP integrations |
 
 The agent never holds the Carapa-Mail token: api-relay injects the project's
 token. Before each run, `bin/runtime/carapa-mail.ts` sends an MCP `initialize`
@@ -630,8 +661,16 @@ through the relay; HTTP 200 means the project has a working token, and the
 Claude, Codex and ACP runners then add `carapa-mail` for that run (Claude
 `--mcp-config`, Codex `-c mcp_servers.carapa-mail.url=…`, ACP session
 `mcpServers`). A warm session restarts when that result changes, so toggling
-the project setting takes effect on the next message. Pi, OpenCode and the
-Antigravity SDK harness do not receive it.
+the project setting takes effect on the next message. The same runners also
+add the services listed by the relay's `GET /.mcp-services` (the project's
+connected OAuth services and its custom integrations with an `mcpPath`), with
+the same restart rule. Pi gets them (and `carapa-mail`) through a run-scoped
+`--mcp-config` file in its session dir (global scope, so no approval prompt in
+RPC mode; nothing is written to the working directory or the shared home), and
+a warm Pi session restarts when the set changes. OpenCode gets them as `remote`
+entries in the `mcp` block of its generated config, or in
+`OPENCODE_CONFIG_CONTENT` when the user set `OPENCODE_CONFIG`. Only the
+Antigravity SDK harness does not receive them.
 
 ## Local LLM Access
 
@@ -669,6 +708,7 @@ Passed into the container via `docker-compose.yml`:
 | `IPC_MOUNT`                  | Host `.env`                 | Shared run directory for args/output/exit_code                                          |
 | `EXTRA_MOUNT_1` / `EXTRA_MOUNT_2` | Board project settings | Optional host folders mounted read-only at `/workspace/<EXTRA_MOUNT_N_NAME>`; sources must be in CarapaBox's mount allowlist |
 | `EXTRA_MOUNT_1_NAME` / `EXTRA_MOUNT_2_NAME` | Board project settings | Folder name under `/workspace` for each extra mount (source leaf name, suffixed `-1`/`-2` on conflict) |
+| `PROJECT_MOUNTS` | Board (via `sandbox_start`) | JSON array of `{name, path}`. Each existing folder is mounted read-only at `/workspace/projects/<name>` (up to 200; missing folders are skipped and reported). CarapaBox generates the mounts at start; the variable is not set in the container. See `docs/mount-allowlist.md` |
 | `SSH_KEYS_FOLDER`            | Stack `.env` or root `.env` | Path to `.ssh` directory for git. Stack value takes priority; falls back to root `.env` |
 | `ENABLE_SSHD`                | `.env`                      | Initial SSH preference for manual launches (default `0`); Board manages subsequent changes |
 
@@ -775,6 +815,8 @@ without agent tokens. Initial navigation uses the descriptor URL, a worktree
 `.preview-url`, an optional project startup hook, or `http://nginx/` (port 80).
 The default workspace browser can start without an agent run. In a conversation,
 select its browser to share cookies and tabs with subsequent agent turns.
+`browser-list-open <contextId>...` is read-only: it never starts, closes or locks a
+browser, and prints the subset of up to 50 given contexts that are open as a JSON array.
 
 For projects without nginx, add `.agent/start-browser.sh` in the checkout. The
 helper runs this fixed hook with Bash from that directory, inheriting the shared

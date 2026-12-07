@@ -9,10 +9,7 @@
 !harness/install.py
 !harness/verify.py
 !install-antigravity-acp.sh
-!pi-models.json
-!prime-models.json
 !prime-settings.json
-!omp-models.json
 !omp-settings.json
 !omp-lsp.json
 bin/**/*.test.*

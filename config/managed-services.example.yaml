@@ -9,8 +9,11 @@ carapa-board:
   helperReadOnlyPaths:
     - /home/youruser/my-stacks/security
     - /home/youruser/.carapa/secrets/board
-  healthUrl: http://host.docker.internal:3000/health
+  healthUrl: https://host.docker.internal:3000/health
   service: carapa-board
+  # Optional: run the build's RUN steps under a host cgroup that has a memory
+  # limit (see docs/managed-services.md), so a build cannot exhaust host memory.
+  # buildCgroupParent: carapa-build.slice
 carapa-brain:
   # Build-only: without composeDir, restart_service refuses this service.
   buildDir: /home/youruser/carapa-brain

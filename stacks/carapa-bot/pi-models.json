@@ -3,6 +3,9 @@
     "anthropic": {
       "baseUrl": "http://api-relay:8080/anthropic-api"
     },
+    "google": {
+      "baseUrl": "http://api-relay:8080/google/v1beta"
+    },
     "freellmapi": {
       "baseUrl": "http://llama-proxy:3001/v1",
       "api": "openai-completions",

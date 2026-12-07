@@ -80,6 +80,7 @@ CarapaBox runs in two modes. Both use the same relay path — no config changes 
 - **Trusted control-plane tools** - `sandbox_exec` uses image commands for stacks declaring `x-carapa-command-source: image`; other stacks prefer protected overrides in `/usr/local/stack-cli-bin` before image defaults in `/usr/local/ai-cli-bin`
 - **OPA/Rego command policies** - Per-stack `.rego` policies compiled to WASM authorize normalized trusted-tool invocations by service
 - **Hot-reloadable network policies** - YAML-based domain allowlists applied to the Squid egress proxy without restart
+- **Shared volumes are untrusted on the host** - Everything a sandbox can write (the repository including `.git`, group directory, agent home, IPC) must never be executed on the host: no Git, editor, build or prompt integration inside it. Work in a clone outside all mounts. See [trust boundary](docs/security-policies.md#trust-boundary-shared-volumes-on-the-host)
 - **Resource limits** - Stacks can define CPU, memory, and process limits
 - **Network isolation** - Each agent instance gets its own internal bridge network (`agent_egress_{project}`); agents cannot see each other. Outbound traffic is routed through an egress proxy with a domain allowlist
 - **SSH key isolation** - Git SSH keys never enter sandbox containers; remote git operations run in ephemeral containers via `sandbox_git`
@@ -112,9 +113,38 @@ CarapaBox requires Docker on the host. Bun is only needed if you are running the
 
 - **Bun Runtime** (Host mode only): [Install Bun](https://bun.sh)
 - **OPA CLI** (Host mode only): [Install OPA](https://www.openpolicyagent.org/docs/latest/#running-opa) — needed to compile `.rego` → `.wasm` policies. In container mode, OPA is bundled and policies compile automatically at startup
-- **gVisor** (recommended): [Install gVisor](https://gvisor.dev/docs/user_guide/install/) or run `sudo bash scripts/install-gvisor.sh` (verifies checksums; re-run it to update). Provides kernel-level isolation for agent containers via `runtime: runsc`. Not required — agent containers work without it, but strongly recommended for production
+- **gVisor** (required for the bundled `carapa-bot` stack): [Install gVisor](https://gvisor.dev/docs/user_guide/install/) or run `sudo bash scripts/install-gvisor.sh` (verifies checksums; re-run it to update). Provides kernel-level isolation for agent containers via `runtime: runsc`. Required by the bundled `carapa-bot` stack, which sets `runtime: runsc` and does not start without it. Recommended for any other stack, which can run without it
 - **Agent harnesses** (Claude Code, Codex and others) are not bundled. They run on your own provider subscriptions or API keys; see [API credential relay](#api-credential-relay) and [provider accounts](docs/provider-accounts.md).
-- **Agent image**: No prebuilt agent image is published. Build it locally with `stacks/rebuild-agents.sh` (or `stacks/carapa-bot/build.sh`), which builds `carapa-bot:0.1.0` and then scans it for CVEs; the scan needs `trivy` or `docker scout`, or pass `--no-scan` for a development build.
+- **Agent image**: Build it locally with `stacks/rebuild-agents.sh` (or `stacks/carapa-bot/build.sh`), which builds `carapa-bot:<version>` (`<version>` from `stacks/carapa-bot/VERSION`) and then scans it for CVEs; the scan needs `trivy` or `docker scout`, or pass `--no-scan` for a development build. Released versions are also published to Docker Hub (amd64 only; see [publishing images](docs/publishing-images.md)), and `bin/quick-install.sh --images prebuilt` installs from them.
+
+## Quick install (stand-alone)
+
+One command installs CarapaBox on its own (no CarapaBoard): controller, egress
+proxy, the `carapa-bot` sandbox image and agent harnesses. It is idempotent and
+keeps existing configuration and secrets. It needs Docker and (Linux/WSL2)
+gVisor; it tells you what is missing.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/carapa-ai/carapa-box/main/bin/quick-install.sh | bash
+# or, from a checkout:
+bash bin/quick-install.sh --help
+```
+
+It has two image modes:
+
+- `--images build` (the default, for developers): builds every image from the
+  checkout. Needs `docker login dhi.io` (free with a Docker Hub account) and
+  takes 10–30 minutes.
+- `--images prebuilt`: pulls the published images of the checkout's version
+  (`package.json` and `stacks/carapa-bot/VERSION`) from Docker Hub instead,
+  namespace `carapaai` unless `--image-namespace` says otherwise. No dhi.io
+  login, no local build. It stops before configuring anything when one of the
+  tags is not published (for example on an unreleased `main`), and refuses
+  images built for another CPU architecture (published images are amd64 only).
+
+`CARAPA_IMAGES` and `CARAPA_IMAGE_NAMESPACE` set the same options for the
+`curl | bash` form. A re-run keeps the previous install's mode unless you pass
+another.
 
 ## Guided setup (strongly recommended)
 
@@ -228,6 +258,8 @@ bash .agent/skills/setup/scripts/check-controller.sh --url http://127.0.0.1:3100
 Add provider keys as files in `${SECRETS_ROOT}/egress` (for example
 `anthropic_api_key`); `egress-proxy/build.sh` creates empty placeholders for the rest.
 
+To publish the locally built images to a container registry, see [publishing images](docs/publishing-images.md).
+
 ### Development (Host Mode)
 
 Runs as a local process for faster iteration. Requires [Bun](https://bun.sh).
@@ -305,7 +337,7 @@ bun src/index.ts --http --port=3100
 
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
-| `GET` | `/health` | None | Health check — `status`, `name`, `active_sessions`, `memory`, `uptime` |
+| `GET` | `/health` | None | Health check (used by the container healthcheck) — `status`, `name`, `active_sessions`, `memory`, `uptime` |
 | `GET` | `/status` | None | Alias for `/health` |
 | `GET` | `/api/admin/info` | AdminToken | System overview (stacks, egress status) |
 | `GET` | `/api/admin/stacks` | AdminToken | List all stacks with policy status |
@@ -345,6 +377,8 @@ bun src/index.ts --http --port=3100
 - `http://172.17.0.1:3100/` (Linux bridge network)
 
 ## MCP Tools
+
+The HTTP MCP endpoint (`/api/mcp`) serves both protocol eras, chosen per request after bearer-token authentication. The 2025 lane is sessionful (`initialize`, `Mcp-Session-Id`, GET stream) and unchanged. A request that carries the 2026-07-28 `params._meta` envelope is served by a stateless lane: no `initialize`, no session header, `server/discover` available, results carry `resultType`, and `tools/list` is sorted by name. Logging is deprecated in 2026-07-28, so that lane sends `notifications/message` (live tool output) on a request's own response stream only when the request sets `_meta["io.modelcontextprotocol/logLevel"]`, and only at or above that level; otherwise the output goes to the controller's stderr and the result is unchanged. The 2026-07-28 lane has no `subscriptions/listen` and no list-changed stream. stdio and the hub WebSocket transport stay on the 2025 protocol.
 
 ### Core tools (always available)
 
@@ -391,6 +425,7 @@ The enable flags are checked for presence only: any non-empty value (even `false
 | `sandbox_worktree` | `ENABLE_SANDBOX_GIT=true` | Manage git worktrees for isolated task branches |
 | `sandbox_branch` | `ENABLE_SANDBOX_GIT=true` | Atomic git branch lifecycle: `commit` (stage + commit), `prepare_review` (commit + rebase), `inspect` (optional linked-repository hook), `merge` (merge + cleanup), `archive`/`cleanup` (remove worktree + free preview port without merging), `reject` |
 | `sandbox_issues` | `ENABLE_GIT_ISSUES=true` | Read GitLab or GitHub issues: `list`, `get`, `list_comments` (ephemeral container) |
+| `sandbox_code_host` | `ENABLE_GIT_HOST_WRITE=true` | Write to a GitLab or GitHub repository: `issue_comment`, `issue_close`, `mr_create`, `mr_get`, `mr_comments`, `whoami`, `author_permission` (read-only collaborator permission / member access) (ephemeral container; needs a write-scope token; called by CarapaBoard over the API-token connection) |
 
 #### Issue tracker credentials
 
@@ -726,8 +761,10 @@ exec bash scripts/start-external.sh
   not scanned. A shared workspace's hook can launch its intended child apps.
 - When Docker's restart policy brings the sandbox back on its own (host reboot,
   OOM recovery), CarapaBox reruns only this project hook — detected by the
-  container's changed start time, both live and in a boot sweep. Stack host hooks
-  are not rerun. It is not an app crash supervisor or a browser-preview hook.
+  container's changed start time, both live and in a boot sweep. If the Docker
+  events watcher drops and reconnects, it re-syncs proxy networks and project
+  startup hooks to catch restarts missed during the gap. Stack host hooks are
+  not rerun. It is not an app crash supervisor or a browser-preview hook.
 
 Upgrade the controller before relying on this contract. The controller-owned
 `stacks/<stack>/after-start.sh` remains a separate hook and retains its behavior.
@@ -852,11 +889,12 @@ cp .env.example .env
 | `SANDBOX_STACKS_DIR` | Directory containing stack definitions | `./stacks` |
 | `ENABLE_SANDBOX_GIT` | Enable `sandbox_git`, `sandbox_worktree`, `sandbox_branch` tools | *(disabled)* |
 | `ENABLE_GIT_ISSUES` | Enable `sandbox_issues` tool | *(disabled)* |
+| `ENABLE_GIT_HOST_WRITE` | Enable `sandbox_code_host` tool (issue comment/close, merge/pull request create/get/comments, whoami; separate from the read-only `sandbox_issues`) | *(disabled)* |
 | `ENABLE_SANDBOX_TMUX` | Enable the `/api/tmux/*` REST+SSE routes (board shell bridge) | *(disabled)* |
 | `AUDIT_LOG_PATH` | Path to audit JSONL log file (rotates at 50 MB, one `.1` backup) | `/var/log/carapabox/audit.jsonl` in the container, otherwise `generated/audit.jsonl` in the project directory (gitignored) |
 | `SANDBOX_HOST_DIR` | Absolute host path of this project — required for containerised mode | *(none)* |
 | `SSH_KEYS_FOLDER` | Host `.ssh` directory for git remote operations via `sandbox_git` | *(none)* |
-| `GIT_REMOTE_PIN_REQUIRED` | When `true`, keyed remote git operations (`sandbox_git` push/fetch/pull/clone/ls-remote, `sandbox_worktree` add/reset fast-forward, `sandbox_branch` merge `autoPush`, linked-repository pushes) are refused with `[SECURITY] remote URL not pinned` unless the caller passes `remoteUrl`. When unset, unpinned operations still run but log `[git] unpinned remote`. Operators enable it after the board passes `remoteUrl`. A given `remoteUrl` (SSH only) is used through a box-owned staging repo, so the agent-writable `.git/config` (`remote.*.url`, `pushurl`, `insteadOf`) never selects the remote. Note: `StrictHostKeyChecking=no` is unchanged (an `accept-new` known_hosts needs a writable box-owned file mounted into the keyed container and was not verified to keep first-contact pushes working). | *(unset)* |
+| `GIT_REMOTE_PIN_REQUIRED` | When `true`, keyed remote git operations (`sandbox_git` push/fetch/pull/clone/ls-remote, `sandbox_worktree` add/reset fast-forward, `sandbox_branch` merge `autoPush`, linked-repository pushes) are refused with `[SECURITY] remote URL not pinned` unless the caller passes `remoteUrl`. When unset, unpinned operations still run but log `[git] unpinned remote`. Operators enable it after the board passes `remoteUrl`. A given `remoteUrl` (SSH only) is used through a box-owned staging repo, so the agent-writable `.git/config` (`remote.*.url`, `pushurl`, `insteadOf`) never selects the remote. With `remoteUrl`, one leading `-C <relative dir>` is accepted for a nested repository; the keyed container still never sees the agent repo. Note: `StrictHostKeyChecking=no` is unchanged (an `accept-new` known_hosts needs a writable box-owned file mounted into the keyed container and was not verified to keep first-contact pushes working). | *(unset)* |
 | `IPC_MOUNT` | Host IPC directory for inter-container communication (a stack `.env` value takes precedence) | *(none; falls back to `$CARAPA_DATA_DIR/data/ipc`, then `CARAPA_BOX_IPC_HOST_DIR`)* |
 | `LOG_LEVEL` | Controller log level (pino); the one-shot CLI defaults to `warn` | `info` |
 | `LOG_COLOR` | Set to `false` to disable colored dev logs (ignored when `NODE_ENV=production`) | *(colored)* |
@@ -871,11 +909,12 @@ cp .env.example .env
 | `DOCKER_GID` | Docker socket group, baked in at build time (container mode) | `999` |
 | `BOX_UID` / `BOX_GID` | Controller runtime identity (container mode) | `1000` |
 | `ENABLE_NGINX_PROXY`, `NGINX_PROXY_*` | Generated host-nginx routes per running project (see `.env.example`) | *(disabled)* |
+| `NGINX_PROXY_APP_BRIDGE_ORIGIN` | Optional CarapaBoard browser-facing `http(s)` origin injected as `<script src="<origin>/app-bridge.js"></script>` before `</body>` on generated nginx routes for the board App tab's Pick element tool; requires `ngx_http_sub_module` in external nginx — see [docs/ingress.md](docs/ingress.md) | *(disabled)* |
 | `ENABLE_INGRESS_PROXY`, `INGRESS_*` | Shared HTTP/SSH ingress — see [docs/ingress.md](docs/ingress.md) | *(disabled)* |
 | `PROVIDER_ACCOUNTS_DIR`, `PROVIDER_*` | Board-managed provider logins — see [docs/provider-accounts.md](docs/provider-accounts.md) | *(disabled)* |
 | `CARAPA_BOX_HOME` and `CARAPA_BOX_*_HOST_DIR` | Private installation directory — see [docs/installation-data.md](docs/installation-data.md) | *(repository-local)* |
 
-`ENABLE_SANDBOX_GIT`, `ENABLE_GIT_ISSUES` and `ENABLE_SANDBOX_TMUX` are checked for presence only: any non-empty value (even `false`) enables the feature.
+`ENABLE_SANDBOX_GIT`, `ENABLE_GIT_ISSUES`, `ENABLE_GIT_HOST_WRITE` and `ENABLE_SANDBOX_TMUX` are checked for presence only: any non-empty value (even `false`) enables the feature.
 
 ### Mount Security
 
@@ -890,6 +929,8 @@ allowed:
 ```
 
 Add the parent directories that cover your `AGENT_HOME`, `LOCAL_REPO`, `GROUP_DIR`, and `IPC_MOUNT` paths. Use absolute paths — environment variables are not expanded.
+
+Group folders and the IPC tree under `CARAPA_DATA_DIR` (and group folders under `CARAPA_BOX_GROUPS_ROOT`) need no allowlist entry: `GROUP_DIR`, `PROJECT_MOUNTS` and `IPC_MOUNT` may use them, while project-settings paths (`AGENT_HOME`, extra mounts, a `LOCAL_REPO` other than the group folder) may not. See [Board data directory](./docs/mount-allowlist.md#board-data-directory-carapa_data_dir).
 
 After validation, `sandbox_start` creates/checks the workspace (`LOCAL_REPO`) and per-instance IPC directory as the controller's numeric UID/GID (1000:1000 in the standard deployment). This also covers new repository locations saved in CarapaBoard settings. In container mode, their parent directories must already exist. Existing directories keep their permissions; an unwritable directory fails startup before the running instance is stopped. Custom stacks using another UID/GID need compatible workspace permissions.
 

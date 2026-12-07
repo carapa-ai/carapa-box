@@ -1,10 +1,11 @@
-import { test, expect } from 'bun:test';
+import { test, expect, spyOn } from 'bun:test';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { appNginxRoutePresent, checkAppNginxHostname, registerNginxProxyRoute, setAppNginxRoute } from './nginx-proxy.js';
-import { controlAppPublication, projectPublishedHostnames } from './app-publications.js';
+import { appNginxRoutePresent, checkAppNginxHostname, refreshAppNginxRoute, registerNginxProxyRoute, renderRoute, setAppNginxRoute } from './nginx-proxy.js';
+import { controlAppPublication, projectPublishedHostnames, reconcileAppPublicationRoutes } from './app-publications.js';
+import { logger } from './logger.js';
 
 test('app HTTPS routing prevents hostname takeover, rolls back reload failures and removes only its own route', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'carapa-app-route-'));
@@ -258,6 +259,278 @@ test('published hostnames list only names nginx routes to the project: its route
                 if (value === undefined) delete process.env[key];
                 else process.env[key] = value;
             }
+        }
+    });
+});
+
+test('re-publishing an app keeps its own earlier reserved hostname while enabled or unpublished, without opening it to other ids, projects, or taken routes', async () => {
+    await withProxyDir(async (dir) => {
+        const directory = path.join(dir, 'ingress');
+        const settings: Record<string, string | undefined> = {
+            NGINX_PROXY_DOMAIN: 'ex.test',
+            NGINX_PROXY_DOMAIN2: undefined,
+            INGRESS_PUBLIC_HOST: '192.168.1.10',
+            INGRESS_STATE_HOST_DIR: '/private/ingress',
+            INGRESS_HTTP_ALLOW_CIDRS: '172.19.0.2/32',
+            INGRESS_SSH_ALLOW_CIDRS: '192.168.1.0/24',
+        };
+        const previous = Object.fromEntries(Object.keys(settings).map((key) => [key, process.env[key]]));
+        for (const [key, value] of Object.entries(settings)) {
+            if (value === undefined) delete process.env[key];
+            else process.env[key] = value;
+        }
+        try {
+            await fs.mkdir(path.join(directory, 'compose'), { recursive: true });
+            await fs.mkdir(path.join(directory, 'targets'), { recursive: true });
+            await fs.mkdir(path.join(directory, 'publications', 'www-site'), { recursive: true });
+            for (const project of ['www-site', 'other-project']) {
+                await fs.writeFile(path.join(directory, 'compose', `${project}.json`), JSON.stringify({ services: { agent: {} } }));
+                await fs.writeFile(path.join(directory, 'targets', `${project}.json`), '[]');
+            }
+            // Pre-existing publication stored before the reserved-label check existed.
+            await fs.writeFile(
+                path.join(directory, 'publications', 'www-site', 'app.json'),
+                JSON.stringify({ id: 'app', enabled: true, service: 'agent', targetPort: 3000, port: 22000, hostname: 'legacy.ex.test' }),
+            );
+            const appIdentity = createHash('sha256').update(JSON.stringify(['www-site', 'app'])).digest('hex');
+            const appConf = path.join(dir, `app-${appIdentity}.carapa.conf`);
+            await fs.writeFile(appConf, '# Generated app route by CarapaBox. Do not edit.\n' + renderRoute(['legacy.ex.test'], 22000));
+
+            let reloads = 0;
+            const reload = async () => { reloads++; };
+            const deps: Parameters<typeof controlAppPublication>[2] = {
+                directory,
+                enabled: () => true,
+                proxyEnabled: () => true,
+                requireSandbox: async () => {},
+                reserve: async () => 22000,
+                wait: async () => {},
+                endpoints: async () => [],
+                route: (project, id, target) => setAppNginxRoute(project, id, target, reload),
+                checkHostname: checkAppNginxHostname,
+                routePresent: appNginxRoutePresent,
+            };
+
+            // 1. Re-publishing while enabled ("Update publication") keeps its own earlier hostname.
+            const updated = await controlAppPublication('www-site', {
+                id: 'app',
+                action: 'publish',
+                service: 'agent',
+                targetPort: 3000,
+                hostname: 'legacy.ex.test',
+                ownHostnames: ['www-site.ex.test'],
+            }, deps);
+            expect(updated).toMatchObject({ enabled: true, hostname: 'legacy.ex.test', url: 'https://legacy.ex.test/' });
+
+            // 2. A different publication id or another project cannot claim that hostname.
+            await expect(controlAppPublication('www-site', {
+                id: 'other-id',
+                action: 'publish',
+                service: 'agent',
+                targetPort: 3001,
+                hostname: 'legacy.ex.test',
+                ownHostnames: ['www-site.ex.test'],
+            }, deps)).rejects.toThrow('reserved');
+            await expect(controlAppPublication('other-project', {
+                id: 'app',
+                action: 'publish',
+                service: 'agent',
+                targetPort: 3000,
+                hostname: 'legacy.ex.test',
+                ownHostnames: ['other-project.ex.test'],
+            }, deps)).rejects.toThrow('reserved');
+
+            // 3. Unpublish preserves stored hostname so re-publishing with it succeeds.
+            await controlAppPublication('www-site', { id: 'app', action: 'unpublish' }, deps);
+            expect(await appNginxRoutePresent('www-site', 'app')).toBe(false);
+            const republished = await controlAppPublication('www-site', {
+                id: 'app',
+                action: 'publish',
+                service: 'agent',
+                targetPort: 3000,
+                hostname: 'legacy.ex.test',
+                ownHostnames: ['www-site.ex.test'],
+            }, deps);
+            expect(republished).toMatchObject({ enabled: true, hostname: 'legacy.ex.test', url: 'https://legacy.ex.test/' });
+            expect(reloads).toBeGreaterThanOrEqual(2);
+            expect(await fs.readFile(appConf, 'utf8')).toContain('server_name legacy.ex.test;');
+
+            // 4. If another route takes the name while unpublished, re-publishing is still refused.
+            await controlAppPublication('www-site', { id: 'app', action: 'unpublish' }, deps);
+            await fs.writeFile(path.join(dir, 'legacy.carapa.conf'), 'server {\n    server_name legacy.ex.test;\n}\n');
+            await expect(controlAppPublication('www-site', {
+                id: 'app',
+                action: 'publish',
+                service: 'agent',
+                targetPort: 3000,
+                hostname: 'legacy.ex.test',
+                ownHostnames: ['www-site.ex.test'],
+            }, deps)).rejects.toThrow('already assigned');
+        } finally {
+            for (const [key, value] of Object.entries(previous)) {
+                if (value === undefined) delete process.env[key];
+                else process.env[key] = value;
+            }
+        }
+    });
+});
+
+test('reconciling app publication routes refreshes enabled routes with bridge directives, skips unchanged/disabled/evicted ones, and isolates failures', async () => {
+    await withProxyDir(async (dir) => {
+        const directory = path.join(dir, 'ingress');
+        const previousBridge = process.env.NGINX_PROXY_APP_BRIDGE_ORIGIN;
+        const previousDomain = process.env.NGINX_PROXY_DOMAIN;
+        const warn = spyOn(logger, 'warn').mockImplementation(() => logger);
+        try {
+            process.env.NGINX_PROXY_DOMAIN = 'ex.test';
+            delete process.env.NGINX_PROXY_APP_BRIDGE_ORIGIN;
+            const pubDir = path.join(directory, 'publications', 'www-site');
+            await fs.mkdir(pubDir, { recursive: true });
+            await fs.writeFile(
+                path.join(pubDir, 'app.json'),
+                JSON.stringify({ id: 'app', enabled: true, service: 'agent', targetPort: 3000, port: 22000, hostname: 'legacy.ex.test' }),
+            );
+            await fs.writeFile(
+                path.join(pubDir, 'disabled.json'),
+                JSON.stringify({ id: 'disabled', enabled: false, service: 'agent', targetPort: 3001, port: 22001, hostname: 'old.ex.test' }),
+            );
+            await fs.writeFile(
+                path.join(pubDir, 'no-host.json'),
+                JSON.stringify({ id: 'no-host', enabled: true, service: 'agent', targetPort: 3002, port: 22002 }),
+            );
+            await fs.writeFile(
+                path.join(pubDir, 'evicted.json'),
+                JSON.stringify({ id: 'evicted', enabled: true, service: 'agent', targetPort: 3003, port: 22003, hostname: 'taken.ex.test' }),
+            );
+            await fs.writeFile(path.join(pubDir, 'corrupt.json'), '{not-json');
+
+            const appIdentity = createHash('sha256').update(JSON.stringify(['www-site', 'app'])).digest('hex');
+            const appConf = path.join(dir, `app-${appIdentity}.carapa.conf`);
+            const baseline = '# Generated app route by CarapaBox. Do not edit.\n' + renderRoute(['legacy.ex.test'], 22000);
+            await fs.writeFile(appConf, baseline);
+            await fs.writeFile(path.join(dir, 'taken.carapa.conf'), 'server {\n    server_name taken.ex.test;\n}\n');
+
+            let reloads = 0;
+            const deps = {
+                directory,
+                enabled: () => true,
+                proxyEnabled: () => true,
+                refreshRoute: (project: string, id: string, target: { hostname: string; port: number }) =>
+                    refreshAppNginxRoute(project, id, target, async () => { reloads++; }),
+            };
+
+            // With bridge origin unset, the matching file is untouched and nginx is not reloaded.
+            await reconcileAppPublicationRoutes(deps);
+            expect(reloads).toBe(0);
+            expect(await fs.readFile(appConf, 'utf8')).toBe(baseline);
+            expect((await fs.readdir(dir)).filter((name) => name.endsWith('.conf')).sort()).toEqual([
+                `app-${appIdentity}.carapa.conf`,
+                'taken.carapa.conf',
+            ]);
+            expect(warn).toHaveBeenCalledTimes(1);
+
+            // With a valid bridge origin, the enabled route is rewritten once and disabled/no-host/evicted get no file.
+            process.env.NGINX_PROXY_APP_BRIDGE_ORIGIN = 'https://board.example.com';
+            await reconcileAppPublicationRoutes(deps);
+            expect(reloads).toBe(1);
+            const updated = await fs.readFile(appConf, 'utf8');
+            expect(updated).toContain('proxy_set_header Accept-Encoding "";');
+            expect(updated).toContain("sub_filter '</body>' '<script src=\"https://board.example.com/app-bridge.js\"></script></body>';");
+            expect((await fs.readdir(dir)).filter((name) => name.endsWith('.conf')).sort()).toEqual([
+                `app-${appIdentity}.carapa.conf`,
+                'taken.carapa.conf',
+            ]);
+
+            // A second pass with identical content does not rewrite or reload nginx.
+            await reconcileAppPublicationRoutes(deps);
+            expect(reloads).toBe(1);
+        } finally {
+            warn.mockRestore();
+            if (previousBridge === undefined) delete process.env.NGINX_PROXY_APP_BRIDGE_ORIGIN;
+            else process.env.NGINX_PROXY_APP_BRIDGE_ORIGIN = previousBridge;
+            if (previousDomain === undefined) delete process.env.NGINX_PROXY_DOMAIN;
+            else process.env.NGINX_PROXY_DOMAIN = previousDomain;
+        }
+    });
+});
+
+test('concurrent app route refresh and stack route eviction serialize so an evicted app route is never restored', async () => {
+    await withProxyDir(async (dir) => {
+        const previousBridge = process.env.NGINX_PROXY_APP_BRIDGE_ORIGIN;
+        const stackDir = path.join(dir, 'stack-victim');
+        await fs.mkdir(stackDir);
+        const appIdentity = createHash('sha256').update(JSON.stringify(['demo', 'app'])).digest('hex');
+        const appConf = path.join(dir, `app-${appIdentity}.carapa.conf`);
+        try {
+            // Case 1: refresh holds the route-dir lock (and fails/rolls back) while a concurrent
+            // stack start wants to claim victim.ex.test. Without shared serialization, stack eviction
+            // runs mid-refresh and refresh's rollback recreates app-*.carapa.conf alongside victim.carapa.conf.
+            delete process.env.NGINX_PROXY_APP_BRIDGE_ORIGIN;
+            const baseline = '# Generated app route by CarapaBox. Do not edit.\n' + renderRoute(['victim.ex.test'], 22000);
+            await fs.writeFile(appConf, baseline);
+            process.env.NGINX_PROXY_APP_BRIDGE_ORIGIN = 'https://board.example.com';
+
+            let refreshEntered!: () => void;
+            const refreshInReload = new Promise<void>((resolve) => { refreshEntered = resolve; });
+            let releaseRefresh!: () => void;
+            const refreshGate = new Promise<void>((resolve) => { releaseRefresh = resolve; });
+            let refreshReloadCalls = 0;
+            let registerReloadSawRefreshCalls = -1;
+
+            const refreshPromise = refreshAppNginxRoute('demo', 'app', { hostname: 'victim.ex.test', port: 22000 }, async () => {
+                refreshReloadCalls++;
+                if (refreshReloadCalls === 1) {
+                    refreshEntered();
+                    await refreshGate;
+                    throw new Error('transient reload failure');
+                }
+            }).catch((error: unknown) => error);
+
+            await refreshInReload;
+            const registerPromise = registerNginxProxyRoute(stackDir, 'victim', execCompose, undefined, async () => {
+                registerReloadSawRefreshCalls = refreshReloadCalls;
+            });
+            // Let the event loop turn so an unserialized registerNginxProxyRoute would race ahead.
+            await new Promise((resolve) => setTimeout(resolve, 15));
+            expect(registerReloadSawRefreshCalls).toBe(-1);
+            releaseRefresh();
+
+            const refreshError = await refreshPromise;
+            expect(refreshError).toBeInstanceOf(Error);
+            await registerPromise;
+
+            expect(registerReloadSawRefreshCalls).toBe(2);
+            expect((await fs.readdir(dir)).filter((name) => name.endsWith('.conf')).sort()).toEqual(['victim.carapa.conf']);
+
+            // Case 2: stack registration evicts the app route and pauses in reload while a concurrent
+            // refresh starts; refresh must wait for registration and skip writing the evicted route.
+            await fs.rm(path.join(dir, 'victim.carapa.conf'));
+            await fs.writeFile(appConf, baseline);
+
+            let registerEntered!: () => void;
+            const registerInReload = new Promise<void>((resolve) => { registerEntered = resolve; });
+            let releaseRegister!: () => void;
+            const registerGate = new Promise<void>((resolve) => { releaseRegister = resolve; });
+
+            const registerSecond = registerNginxProxyRoute(stackDir, 'victim', execCompose, undefined, async () => {
+                registerEntered();
+                await registerGate;
+            });
+            await registerInReload;
+
+            let secondRefreshReloads = 0;
+            const refreshSecond = refreshAppNginxRoute('demo', 'app', { hostname: 'victim.ex.test', port: 22000 }, async () => {
+                secondRefreshReloads++;
+            });
+            await new Promise((resolve) => setTimeout(resolve, 15));
+            releaseRegister();
+
+            await Promise.all([registerSecond, refreshSecond]);
+            expect(secondRefreshReloads).toBe(0);
+            expect((await fs.readdir(dir)).filter((name) => name.endsWith('.conf')).sort()).toEqual(['victim.carapa.conf']);
+        } finally {
+            if (previousBridge === undefined) delete process.env.NGINX_PROXY_APP_BRIDGE_ORIGIN;
+            else process.env.NGINX_PROXY_APP_BRIDGE_ORIGIN = previousBridge;
         }
     });
 });

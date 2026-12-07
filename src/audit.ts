@@ -16,6 +16,8 @@ export interface AuditEntry {
     exitCode?: number;
     /** Name of the OPA policy rule that matched (when using Rego policies). */
     policy_name?: string;
+    /** Names (never arguments or results) of an MCP App tool call. */
+    details?: { viewTool: string; tool: string };
 }
 
 /**

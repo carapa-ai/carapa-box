@@ -276,6 +276,77 @@ describe("pinned remote: argv URL rejection", () => {
     });
 });
 
+describe("pinned remote: nested repository with a leading -C", () => {
+    const keylessOf = (runs: Call[]) => runs.filter((r) => r.args.includes("--network") && r.args.includes("/host/repo:/workspace"));
+
+    it("fetch and push run every keyless step in the directory and keep the keyed container away from it", async () => {
+        for (const argv of [["-C", "plugins/mail", "fetch", "origin", "main"], ["-C", "plugins/mail", "push", "origin", "main"]]) {
+            const { runs, deps } = makeDeps();
+            await execRemoteGit(argv, opts("/host/repo"), asDeps(deps));
+            const keyless = keylessOf(runs);
+            expect(keyless.length).toBeGreaterThan(0);
+            for (const { args } of keyless) {
+                expect(args.slice(args.indexOf("carapa/git-ssh") + 1, args.indexOf("carapa/git-ssh") + 3)).toEqual(["-C", "plugins/mail"]);
+                expect(args).toContain("GIT_CEILING_DIRECTORIES=/workspace");
+            }
+            const keyed = runs.filter((r) => hasKeys(r.args));
+            expect(keyed.length).toBeGreaterThan(0);
+            for (const { args } of keyed) {
+                const joined = args.join(" ");
+                expect(args).not.toContain("-C");
+                expect(joined).not.toContain("plugins/mail");
+                expect(joined).not.toContain("/workspace");
+            }
+        }
+    });
+
+    it("push -u configures the upstream inside the directory", async () => {
+        const { runs, deps } = makeDeps();
+        await execRemoteGit(["-C", "plugins/mail", "push", "-u", "origin", "main"], opts("/host/repo"), asDeps(deps));
+        const configs = keylessOf(runs).map((r) => r.args).filter((a) => a.includes("config"));
+        expect(configs).toHaveLength(2);
+        for (const args of configs) expect(args.slice(args.indexOf("carapa/git-ssh") + 1, args.indexOf("carapa/git-ssh") + 3)).toEqual(["-C", "plugins/mail"]);
+    });
+
+    it("ls-remote ignores -C", async () => {
+        const { runs, deps } = makeDeps();
+        await execRemoteGit(["-C", "plugins/mail", "ls-remote", "origin"], opts("/host/repo"), asDeps(deps));
+        expect(runs).toHaveLength(1);
+        expect(runs[0].args.join(" ")).not.toContain("plugins/mail");
+        expect(runs[0].args).not.toContain("-C");
+    });
+
+    it("without -C the keyless steps are not confined and carry no -C", async () => {
+        const { runs, deps } = makeDeps();
+        await execRemoteGit(["fetch", "origin", "main"], opts("/host/repo"), asDeps(deps));
+        for (const { args } of keylessOf(runs)) {
+            expect(args).not.toContain("-C");
+            expect(args.some((a) => a.startsWith("GIT_CEILING_DIRECTORIES"))).toBe(false);
+        }
+    });
+
+    const refused: Array<[string, string[], string]> = [
+        ["a .. segment", ["-C", "plugins/../..", "fetch", "origin", "main"], ".."],
+        ["a . segment", ["-C", "plugins/./.", "fetch", "origin", "main"], "'.'"],
+        ["an absolute dir", ["-C", "/workspace/plugins", "fetch", "origin", "main"], "relative"],
+        ["a leading - dir", ["-C", "-plugins", "fetch", "origin", "main"], "'-'"],
+        ["an empty segment", ["-C", "a//b", "fetch", "origin", "main"], "empty"],
+        ["unsupported characters", ["-C", "a b", "fetch", "origin", "main"], "characters"],
+        ["a second -C", ["-C", "plugins/mail", "-C", "other", "fetch", "origin", "main"], "one leading -C"],
+        ["another leading global option", ["--git-dir=x", "fetch", "origin", "main"], "Global git options"],
+        ["-C after another global", ["--git-dir=x", "-C", "plugins/mail", "fetch", "origin", "main"], "Global git options"],
+        ["-C without a subcommand", ["-C", "plugins/mail"], "Global git options"],
+        ["-C with clone", ["-C", "plugins/mail", "clone", PINNED], "clone cannot use -C"],
+    ];
+    for (const [name, argv, reason] of refused) {
+        it(`refuses ${name} before any container runs`, async () => {
+            const { runs, deps } = makeDeps();
+            await expect(execRemoteGit(argv, opts("/host/repo"), asDeps(deps))).rejects.toThrow(reason);
+            expect(runs).toHaveLength(0);
+        });
+    }
+});
+
 describe("GIT_REMOTE_PIN_REQUIRED", () => {
     beforeEach(() => { process.env.GIT_REMOTE_PIN_REQUIRED = "true"; });
     const unpinned = { repoPath: "/host/repo", sshKeysPath: "/host/.ssh", projectName: "proj" };

@@ -17,7 +17,7 @@ import { daemonIdentity, sendProtocolLine, startProtocolDaemon } from '../protoc
 import { readJournal as readCompleteLines, type JournalCursor as OutputCursor } from '../protocol/journal';
 import { loadAgentArgs, runTagForDirectory } from '../contracts';
 import { acquireSessionLock, releaseSessionLock } from '../sessions';
-import { carapaMailMcpServers } from '../carapa-mail';
+import { RELAY_MCP_CODEX_TOOL_TIMEOUT_SEC, relayMcpServers } from '../carapa-mail';
 import { atomicWrite } from '../files';
 import { containerInstanceId, isAlive, matchesCurrentInstance, terminateProcessTree } from '../processes';
 import { RunV1Writer } from '../run-v1';
@@ -139,7 +139,7 @@ async function run(runDirInput: string): Promise<number> {
   }
   const lock = persistent ? await acquireSessionLock(sessionDir, runDir) : '';
   const rawCodexPath = join(runDir, 'codex.raw.jsonl');
-  const controlPath = join(runDir, 'codex-control.json');
+  const controlPath = join(runDir, 'agent-control.json');
   const stderrPath = join(sessionDir, 'codex-stderr.log');
   const stdinPath = join(sessionDir, 'codex-input');
   const stdoutPath = join(sessionDir, 'codex-stdout.jsonl');
@@ -210,8 +210,11 @@ async function run(runDirInput: string): Promise<number> {
   );
   // Project-scoped servers join carapa-board from config.toml. The app-server
   // reads them only at launch, so a changed set needs a new process.
-  const projectMcpServers = await carapaMailMcpServers();
-  for (const { name, url } of projectMcpServers) childArgs.push('-c', `mcp_servers.${name}.url=${JSON.stringify(url)}`);
+  const projectMcpServers = await relayMcpServers();
+  for (const { name, url } of projectMcpServers) {
+    childArgs.push('-c', `mcp_servers.${name}.url=${JSON.stringify(url)}`);
+    childArgs.push('-c', `mcp_servers.${name}.tool_timeout_sec=${RELAY_MCP_CODEX_TOOL_TIMEOUT_SEC}`);
+  }
   const mcpIdentity = JSON.stringify(projectMcpServers.map(({ name }) => name));
 
   const codexBin = process.env.CARAPA_CODEX_BIN || '/opt/carapa-harness/bin/codex';

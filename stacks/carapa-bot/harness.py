@@ -41,7 +41,7 @@ def image_name(stack):
             match = re.fullmatch(r'\s*(?:export\s+)?CARAPA_BOT_IMAGE\s*=\s*(.*?)\s*', line)
             if match:
                 value = match[1].split(' #', 1)[0].strip().strip('\"\'')
-    value = os.environ.get('CARAPA_BOT_IMAGE', value) or 'carapa-bot:0.1.0'
+    value = os.environ.get('CARAPA_BOT_IMAGE', value) or 'carapa-bot:' + (DEFAULT_STACK / 'VERSION').read_text().strip()
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9./_:@-]*', value):
         raise ValueError('CARAPA_BOT_IMAGE must be a literal, versioned Docker image reference')
     if value.split('@')[0].split('/')[-1].split(':')[0] == 'carapa-bot-agent':

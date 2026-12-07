@@ -58,26 +58,60 @@ For apps that should start with the main sandbox, use the separate
 It runs from the service's configured checkout on managed sandbox starts,
 independently of worktree creation and removal.
 
+Hooks are repo content that the agent can edit. CarapaBox runs them inside the sandbox container, never on the host; keep it that way for your own tooling too (see [Trust boundary: shared volumes on the host](./security-policies.md#trust-boundary-shared-volumes-on-the-host)).
+
 A project can ship two optional, repo-owned hooks that CarapaBox runs around the worktree lifecycle. They keep project-specific provisioning (asset builds, per-worktree databases, …) inside the project, so CarapaBox stays stack-agnostic.
 
 | Hook | When it runs | Purpose |
 |------|--------------|---------|
-| `.agent/worktree-setup.sh` | After symlink provisioning on `add` (including explicit re-provisioning of an existing directory) and `reset`; never on the lightweight `reuse` action | Build assets, clone a per-worktree DB, rewrite the worktree's own `.env`, etc. |
-| `.agent/worktree-teardown.sh` | On `remove`, **before** the worktree is deleted (files + CWD still present) | Drop the per-worktree resources the setup hook created. |
+| `.agent/worktree-setup.sh` | After symlink provisioning and preview sync (so `.preview-url` and `WT_PREVIEW_URL` are already available when previews are enabled) on `add` (including explicit re-provisioning of an existing directory) and `reset`; never on the lightweight `reuse` action | Build assets, clone a per-worktree DB, rewrite the worktree's own `.env`, etc. |
+| `.agent/worktree-teardown.sh` | Whenever the worktree is removed (`remove`, `reset`, `archive`/`cleanup`, and merge cleanup with `WT_ACTION=merge`), **before** the worktree is deleted (files + CWD still present) | Drop the per-worktree resources the setup hook created. |
 | `.agent/worktree-commit.sh` | Before task-branch `commit`, `prepare_review`, and `merge` | Commit and import changes from project-owned linked repositories. |
 | `.agent/worktree-inspect.sh` | On `sandbox_branch:inspect` | Return linked repository diffs in a `CARAPA_HOOK_RESULT=<json>` line. |
 | `.agent/worktree-pre-merge.sh` | After the primary merge preflight, before any persistent merge | Preflight linked repositories without changing their base branches. |
 | `.agent/worktree-merge.sh` | After all preflights, before the primary merge | Merge linked repositories and return their merge metadata. |
+| `.agent/after-merge.sh` | After `merge` lands on the base branch (or an existing branch had nothing left to merge), before task cleanup (worktree and branch mode) | Run post-merge steps in the default checkout (e.g. database migrations). |
 
 Contract:
 
-- **CWD** is the worktree root. The hook derives the main checkout itself (e.g. via `git worktree list`).
+- **CWD** is the worktree root. The hook derives the main checkout itself (e.g. via `git worktree list`). Exception: `.agent/after-merge.sh` runs with the default checkout's repository root as CWD (`WT_PATH` is not set).
 - Both hooks are **optional** — if the file is absent, CarapaBox skips it silently (no regression for projects that don't define them).
 - Setup/teardown hooks are **best-effort** by default. Set
   `WORKTREE_HOOKS_STRICT=1` in the stack environment to make their failures
-  task-fatal. Commit/pre-merge/merge hooks are authoritative when present.
+  task-fatal (and to enable the pre-merge hook check below; set
+  `WORKTREE_HOOK_MERGE_CHECK=0` to disable the check, or set a positive integer
+  `WORKTREE_HOOK_MERGE_CHECK_TIMEOUT_SECONDS` to override its 900-second
+  timeout). Commit/pre-merge/merge hooks are authoritative when present.
+  `.agent/after-merge.sh` is always best-effort (`WORKTREE_HOOKS_STRICT` does
+  not apply): its result is returned in `afterMerge`, and its run is bounded
+  inside the container with `timeout -k 5` to 300 seconds by default (override
+  with a positive integer `AFTER_MERGE_HOOK_TIMEOUT_SECONDS` in the stack
+  `.env`).
+- On `sandbox_worktree:add` with `WORKTREE_HOOKS_STRICT=1`, when this call
+  created the worktree directory and `.agent/worktree-setup.sh` fails, CarapaBox
+  cleans up the partial creation before returning the error, in this order:
+  runs `.agent/worktree-teardown.sh` best-effort (`WT_ACTION=remove`; failures
+  are logged and do not stop cleanup), removes the branch's preview conf,
+  removes the worktree (`git worktree remove --force`, with the admin-directory
+  fallback), and deletes the branch only if this call created it. The error
+  keeps the hook failure output and adds one line summarizing what was removed
+  or could not be removed. Nothing is removed for pre-existing branches (the
+  worktree is removed, the branch stays), existing registered worktree
+  directories, `reset`, or non-strict stacks.
+- Every `sandbox_branch:merge` result with `merged: true` (including when task
+  worktree cleanup fails) includes `mergeCommit`: the 40-character `HEAD` SHA
+  read right after the primary merge commit lands and before
+  `.agent/after-merge.sh` runs, or `null` when the call created no merge commit
+  (nothing left to merge or branch already merged) or the SHA could not be read.
+- `.agent/after-merge.sh` may commit tracked outputs (such as lock files or
+  built assets) to the base branch; those commits are included when `autoPush`
+  pushes the base branch, while `mergeCommit` continues to identify the primary
+  merge commit. The hook must leave the default checkout clean — any
+  uncommitted tracked or untracked changes cause the next merge to be refused.
 - `sandbox_worktree:reset` runs teardown, resets and cleans the primary
-  worktree, restores configured symlinks, then reruns setup.
+  worktree, restores configured symlinks, syncs the preview (writing
+  `.preview-url` and setting `WT_PREVIEW_URL` when previews are enabled), then
+  reruns setup.
 - Board stage transitions use `reuse` for a persisted or recovered worktree.
   They call `add` only on initial creation or confirmed absence. Provisioning
   changes made by an operator require an explicit `add` or `reset`; ordinary
@@ -85,6 +119,27 @@ Contract:
 - Upgrade CarapaBox before deploying a Board version that uses `reuse`. An
   older Box rejects the new action; Board fails the launch rather than
   silently falling back to repeated provisioning.
+
+### Hook check before merge
+
+On strict stacks, `sandbox_branch:merge` verifies `.agent/worktree-setup.sh` on a fresh worktree of the merge result before merging any branch that changes worktree hooks, so a broken hook cannot land on the base branch and block future tasks. The check runs only when all five conditions hold:
+
+1. `sandbox_branch` action `merge` of a task branch that has a worktree (`worktreePath` supplied, with commits to merge);
+2. strict hooks are on (`WORKTREE_HOOKS_STRICT=1` in the stack `.env`);
+3. `WORKTREE_HOOK_MERGE_CHECK` in the stack `.env` is not `0`;
+4. the merge result contains `.agent/worktree-setup.sh`;
+5. `git diff --name-only <merge-base>..<branch>` of the primary repository lists at least one path starting with `.agent/worktree-`.
+
+In every other case the merge skips the check and omits `hookCheck` from the response.
+
+When all five conditions hold, CarapaBox runs the check after the primary `git merge-tree --write-tree` preflight succeeds and before `.agent/worktree-pre-merge.sh`, so nothing persistent is merged in the primary or any linked repository if it fails:
+
+- Any leftover scratch worktree with the same name from an earlier interrupted check is removed before the check starts.
+- CarapaBox creates a detached scratch worktree `.worktrees/hookcheck-<7 characters of the merge tree id>` from a temporary commit built with `git commit-tree` (no branch is created or moved).
+- It provisions the scratch worktree like `add` (symlinks mirrored from the task worktree, preview conf and `.preview-url`, and `WT_PREVIEW_URL`) and runs `.agent/worktree-setup.sh` with `WT_ACTION=add` and `WT_BRANCH` / `WT_SLUG` derived from the scratch name, bounded to 900 seconds by default (override with a positive integer `WORKTREE_HOOK_MERGE_CHECK_TIMEOUT_SECONDS` in the stack `.env`).
+- Afterwards, on pass, fail, or timeout, CarapaBox always runs `.agent/worktree-teardown.sh` best-effort with the scratch environment, removes the scratch preview conf, and removes the scratch worktree and its admin metadata.
+- On failure or timeout, the merge is refused (`merged: false`, task worktree and branch stay untouched) with `[hook-check] .agent/worktree-setup.sh failed on a fresh worktree of the merge result (exit N | timed out after S s):` followed by the last 2000 characters of the hook output.
+- On pass, the merge proceeds as usual and returns `hookCheck: { ran: true, ok: true }`.
 
 ### Provisioning environment
 
@@ -94,10 +149,11 @@ CarapaBox computes these per invocation:
 
 | Env var | Meaning |
 |---------|---------|
-| `WT_PATH` | Absolute path of the worktree (CWD is already this — useful for sanity). |
+| `WT_PATH` | Absolute path of the worktree (CWD is already this — useful for sanity; not set for `.agent/after-merge.sh`). |
 | `WT_BRANCH` | Branch name. |
 | `WT_SLUG` | DB-safe slug derived from the branch (≤40 chars, `[a-z0-9_]`). |
-| `WT_ACTION` | Lifecycle action (`add`, `reuse`, `reset`, `commit`, `prepare_review`, `pre_merge`, `merge`, `archive`, `cleanup`, or `remove`). |
+| `WT_ACTION` | Lifecycle action (`add`, `reuse`, `reset`, `commit`, `prepare_review`, `pre_merge`, `merge`, `after_merge`, `archive`, `cleanup`, or `remove`). |
+| `WT_PREVIEW_URL` | Per-worktree preview URL (`http://nginx:<port>/`) when the stack has `nginx-wt.conf.tmpl` and a port was allocated; unset otherwise. |
 | `WT_BASE_BRANCH` | Configured default branch for branch hooks. |
 | `WT_COMMIT_MESSAGE` | Commit message selected by the lifecycle caller. |
 
@@ -157,9 +213,12 @@ no preview.
   preview (a lock older than 5 minutes counts as stale).
 - `sandbox_ps` lists only the previews of the instance it reports.
 
-The port is written to `<worktree>/.preview-url` as `http://nginx:<port>/`
-(add `.preview-url` to the repo's `.gitignore`) and returned as a
-`preview_port=<n>` line in the `add`/`reset` response.
+On `add` (new or existing worktree) and `reset`, the preview is synced and the
+port is written to `<worktree>/.preview-url` as `http://nginx:<port>/` (add
+`.preview-url` to the repo's `.gitignore`) — and forwarded as `WT_PREVIEW_URL` —
+**before** `.agent/worktree-setup.sh` runs, so the setup hook can read its own
+preview URL. The port is also returned as a `preview_port=<n>` line in the
+`add`/`reset` response.
 
 ## Tool: `sandbox_git`
 

@@ -117,7 +117,8 @@ if (process.argv[2] === 'export') {
         await stopRun(value.runDir, readFileSync(join(value.runDir, 'pid'), 'utf8').trim());
       }
     }
-  });
+    // About 1s alone; under the full suite's load it can need more than the 5s default.
+  }, 30_000);
 
   test('the public wrapper launches a fresh Claude stream and preserves run artifacts', async () => {
     const value = fixture();

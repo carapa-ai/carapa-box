@@ -78,7 +78,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     return;
   }
   if (correction && !['always', 'interrupt-recovery', 'failed-repeat'].includes(mode)) {
-    appendFileSync(capture, `${JSON.stringify({ type: 'control-during-recovery', state: JSON.parse(readFileSync(join(runDir, 'codex-control.json'), 'utf8')).state })}\n`);
+    appendFileSync(capture, `${JSON.stringify({ type: 'control-during-recovery', state: JSON.parse(readFileSync(join(runDir, 'agent-control.json'), 'utf8')).state })}\n`);
     // The correction must preserve an action that already really executed.
     if (mode !== 'actual') publish();
     text('App published.');

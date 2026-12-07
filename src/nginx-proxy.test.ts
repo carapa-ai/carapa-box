@@ -39,12 +39,74 @@ describe("nginx route rendering", () => {
             expect(() => renderRoute(['app.ex.test'], 22073, host)).toThrow('Invalid nginx proxy upstream host');
         }
     });
+    test("allows uploads beyond nginx's 1 MB default", () => {
+        expect(renderRoute(["app.ex.test"], 8080)).toContain("client_max_body_size 50M;");
+    });
     test("closes the server block after its proxy location", () => {
         const route = renderRoute(["app.ex.test"], 8080);
 
         expect(route).toContain("server_name app.ex.test;");
         expect(route).toContain("proxy_pass http://host.docker.internal:8080;");
         expect(route).toEndWith("    }\n}\n");
+    });
+    test("injects the app bridge script only when NGINX_PROXY_APP_BRIDGE_ORIGIN is a valid http(s) origin", () => {
+        const previous = process.env.NGINX_PROXY_APP_BRIDGE_ORIGIN;
+        const warn = spyOn(logger, "warn").mockImplementation(() => logger);
+        try {
+            delete process.env.NGINX_PROXY_APP_BRIDGE_ORIGIN;
+            const baseline = renderRoute(["app.ex.test"], 8080);
+            expect(baseline).not.toContain("sub_filter");
+            expect(baseline).not.toContain("Accept-Encoding");
+            expect(warn).toHaveBeenCalledTimes(0);
+
+            process.env.NGINX_PROXY_APP_BRIDGE_ORIGIN = "   ";
+            expect(renderRoute(["app.ex.test"], 8080)).toBe(baseline);
+            expect(warn).toHaveBeenCalledTimes(0);
+
+            for (const [configured, expectedOrigin] of [
+                ["https://board.example.com", "https://board.example.com"],
+                ["https://board.example.com/", "https://board.example.com"],
+                ["http://localhost:3000/", "http://localhost:3000"],
+            ] as const) {
+                process.env.NGINX_PROXY_APP_BRIDGE_ORIGIN = configured;
+                const injected = renderRoute(["app.ex.test"], 8080);
+                expect(injected).toContain(
+                    `        proxy_set_header Connection "upgrade";\n` +
+                    `        proxy_set_header Accept-Encoding "";\n` +
+                    `        sub_filter '</body>' '<script src="${expectedOrigin}/app-bridge.js"></script></body>';\n` +
+                    `        sub_filter_once on;\n` +
+                    `    }\n}\n`,
+                );
+            }
+            expect(warn).toHaveBeenCalledTimes(0);
+
+            const invalidValues = [
+                "https://board.example.com/path",
+                "https://board.example.com//",
+                "https://board.example.com?x=1",
+                "https://board.example.com#frag",
+                "https://user:pass@board.example.com",
+                "javascript:alert(1)",
+                "https://board'evil.example.com",
+                'https://board"evil.example.com',
+                "https://board;evil.example.com",
+                "https://board$host.example.com",
+                "board.example.com",
+            ];
+            for (const invalid of invalidValues) {
+                warn.mockClear();
+                process.env.NGINX_PROXY_APP_BRIDGE_ORIGIN = invalid;
+                expect(renderRoute(["app.ex.test"], 8080)).toBe(baseline);
+                // Repeated renders with the same invalid value emit only one warning.
+                expect(renderRoute(["app.ex.test"], 8080)).toBe(baseline);
+                expect(warn).toHaveBeenCalledTimes(1);
+            }
+        } finally {
+            if (previous === undefined) delete process.env.NGINX_PROXY_APP_BRIDGE_ORIGIN;
+            else process.env.NGINX_PROXY_APP_BRIDGE_ORIGIN = previous;
+            renderRoute(["app.ex.test"], 8080);
+            warn.mockRestore();
+        }
     });
 });
 

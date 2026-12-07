@@ -483,6 +483,18 @@ describe("BUILD_SCRIPT end-to-end (stub docker)", () => {
     expect(r.argv).toContain(evil);
     expect(fs.existsSync(marker)).toBe(false);
   });
+
+  it("puts the build's RUN steps under the configured parent cgroup", () => {
+    const args = buildHelperArgs("/h/p", "img:tag", "Dockerfile", "carapa-build.slice");
+    // Run what the helper runs: `sh` followed by everything after the image.
+    const i = args.indexOf("--entrypoint");
+    const r = Bun.spawnSync([args[i + 1], ...args.slice(i + 3)], {
+      env: { PATH: `${stubBin()}:${process.env.PATH ?? ""}`, CTX_DIR: mk() },
+    });
+    expect(r.exitCode).toBe(0);
+    const argv = r.stdout.toString().split("\n").filter((l) => l.startsWith("ARG:")).map((l) => l.slice(4));
+    expect(argv.slice(0, 2)).toEqual(["build", "--cgroup-parent=carapa-build.slice"]);
+  });
 });
 
 describe("GIT_COMMIT_RESOLVER_SCRIPT", () => {

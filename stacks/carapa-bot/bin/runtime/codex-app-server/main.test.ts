@@ -320,7 +320,7 @@ describe('typed Codex app-server runner', () => {
         });
         const v1Path = join(currentRunDir, 'output.v1.jsonl');
         await waitFor(() => existsSync(v1Path) && readFileSync(v1Path, 'utf8').includes('"type":"interaction"'), 'parent input request');
-        expect(JSON.parse(readFileSync(join(currentRunDir, 'codex-control.json'), 'utf8'))).toMatchObject({
+        expect(JSON.parse(readFileSync(join(currentRunDir, 'agent-control.json'), 'utf8'))).toMatchObject({
           state: 'running', threadId: 'thread-test', turnId: 'turn-test',
         });
         // Control polling supplies a handshake after child completion has been consumed.
@@ -369,7 +369,7 @@ describe('typed Codex app-server runner', () => {
       stderr: 'inherit',
     });
 
-    const controlPath = join(value.runDir, 'codex-control.json');
+    const controlPath = join(value.runDir, 'agent-control.json');
     try {
       await waitFor(() => {
         if (!existsSync(controlPath)) return false;
@@ -382,7 +382,7 @@ describe('typed Codex app-server runner', () => {
       };
       throw new Error(
         `${error instanceof Error ? error.message : error}; exit=${processHandle.exitCode}; ` +
-        `control=${diagnostic('codex-control.json')}; stderr=${diagnostic('codex-stderr.log')}; ` +
+        `control=${diagnostic('agent-control.json')}; stderr=${diagnostic('codex-stderr.log')}; ` +
         `output=${diagnostic('output.v1.jsonl')}; capture=${
           existsSync(value.capturePath) ? readFileSync(value.capturePath, 'utf8') : '(missing)'
         }`,

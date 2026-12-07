@@ -19,7 +19,8 @@ try {
       if (match) configured = match[1].split(' #')[0].trim().replace(/^["']|["']$/g, '');
     }
   }
-  const image = process.env.CARAPA_BOT_IMAGE || configured || 'carapa-bot:0.1.0';
+  const image = process.env.CARAPA_BOT_IMAGE || configured
+    || `carapa-bot:${fs.readFileSync(path.join(import.meta.dirname, 'VERSION'), 'utf8').trim()}`;
   const selection = JSON.parse(fs.readFileSync(path.join(stack, '.harness/active/selection.json'), 'utf8'));
   if (selection.image_ref !== image) throw new Error('Image changed; select/validate a compatible harness volume with harness.py before startup');
   if (!/^carapa-harness-live-[0-9a-f]{24}$/.test(selection.volume)) throw new Error('invalid harness volume selection');

@@ -29,6 +29,8 @@ info:
     - POST `/api/admin/mcp-connections/login`, `.../login/:id/complete` and
       `.../revoke`
     - DELETE `/api/admin/mcp-connections/login/:id`
+    - POST `/api/admin/mcp-connections/app-view`
+    - POST `/api/admin/mcp-connections/app-tool-call`
 
     These calls also accept the admin token and do not require one to be
     configured. All other admin paths and methods (`/api/admin/info`, `/stacks`, `/logs`, `/config`,
@@ -943,7 +945,7 @@ components:
       properties:
         value:
           type: string
-          description: Authorization code or callback value (max 16 KiB for MCP connections)
+          description: Authorization code, OAuth callback URL, or (for login "token" MCP services) pasted bearer token (max 16 KiB for MCP connections)
 
     McpConnectionTarget:
       type: object
@@ -953,6 +955,19 @@ components:
           type: string
         project:
           type: string
+
+    McpConnectionLoginRequest:
+      type: object
+      required: [service, project]
+      properties:
+        service:
+          type: string
+        project:
+          type: string
+        returnOrigin:
+          type: string
+          maxLength: 255
+          description: 'Optional https origin (new URL(x).origin === x, no path, query, fragment or userinfo). When set on an OAuth service without a static clientId or operator redirectUri, the login uses <returnOrigin>/mcp-oauth/callback/<id> as its redirect URI (callback: "board"); ignored for login "token" services.'
 
     McpConnectionsResponse:
       type: object
@@ -966,6 +981,10 @@ components:
                 type: string
               host:
                 type: string
+              login:
+                type: string
+                enum: [oauth, token]
+                description: Login mode ("oauth" or "token"), present on every admin and operator service
               projects:
                 type: array
                 items:
@@ -996,6 +1015,10 @@ components:
                 type: number
               error:
                 type: string
+              callback:
+                type: string
+                enum: [board, paste]
+                description: '"board" when the per-login Board callback redirect is in use, else "paste"'
 
     RelayIdentity:
       type: object
@@ -1581,7 +1604,11 @@ paths:
     get:
       operationId: getProviderAccountsModels
       summary: Models available per provider account
-      description: Cached for 10 minutes. Shape varies by provider.
+      description: >-
+        Returns per-account model lists (`{ models, fetchedAt }`) or error entries
+        (`{ error, fetchedAt }`) keyed by account id for sign-in accounts and connected
+        `anthropic-api`, `openai` and `mistral-eu` API-key accounts. Other API-key
+        accounts are omitted. Lists are cached for 10 minutes and errors for 60 seconds.
       tags: [admin]
       security:
         - ApiToken: []
@@ -1793,8 +1820,8 @@ paths:
   /api/admin/mcp-connections:
     get:
       operationId: listMcpConnections
-      summary: List MCP OAuth services, projects and logins
-      description: Requires PROVIDER_ACCOUNTS_DIR; credentials are never read or returned.
+      summary: List MCP connection services, projects and logins
+      description: Requires PROVIDER_ACCOUNTS_DIR; stored credentials are never read or returned.
       tags: [admin]
       security:
         - ApiToken: []
@@ -1816,7 +1843,8 @@ paths:
   /api/admin/mcp-connections/login:
     post:
       operationId: startMcpConnectionLogin
-      summary: Start an MCP OAuth login
+      summary: Start an MCP connection login
+      description: 'Starts an OAuth or static-token login. Accepts an optional https returnOrigin (max 255 characters, canonical origin only) to redirect back to <returnOrigin>/mcp-oauth/callback/<id> when an OAuth service uses dynamic client registration without an operator redirectUri. For login "token" services the attempt moves directly to awaitingCallback without authorizationUrl.'
       tags: [admin]
       security:
         - ApiToken: []
@@ -1826,7 +1854,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/McpConnectionTarget'
+              $ref: '#/components/schemas/McpConnectionLoginRequest'
       responses:
         '200':
           description: Login attempt created
@@ -1848,7 +1876,7 @@ paths:
   /api/admin/mcp-connections/login/{id}/complete:
     post:
       operationId: completeMcpConnectionLogin
-      summary: Submit the OAuth callback value for a login
+      summary: Submit the OAuth callback URL or static bearer token for a login
       tags: [admin]
       security:
         - ApiToken: []
@@ -1936,6 +1964,164 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '503':
           $ref: '#/components/responses/AdminUnavailable'
+
+  /api/admin/mcp-connections/app-view:
+    post:
+      operationId: getMcpAppView
+      summary: Fetch the MCP App view of a tool of a connected MCP service
+      description: |
+        Read-only. The relay lists the service's tools with the project's token, finds the tool named `tool`
+        and reads its `ui://` view (`resources/read`). It never calls a tool. With `arguments` the answer also
+        carries `toolResult`, the result of the latest successful call of this tool with the same arguments that
+        passed through the relay (kept in relay memory for 24 hours, at most 2 MiB each). Every response has
+        `Cache-Control: no-store`; errors are the fixed codes below, never upstream text.
+      tags: [admin]
+      security:
+        - ApiToken: []
+        - AdminToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [service, project, tool]
+              additionalProperties: false
+              properties:
+                service:
+                  type: string
+                project:
+                  type: string
+                tool:
+                  type: string
+                  pattern: '^[A-Za-z0-9_.\-/]{1,128}$'
+                arguments:
+                  type: object
+                  description: The call's arguments; selects the kept result (object keys compared in sorted order). The body is at most 64 KiB
+      responses:
+        '200':
+          description: "The view, or `view: null` when the service has no such tool or the tool has no `ui://` view"
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [view]
+                properties:
+                  view:
+                    nullable: true
+                    type: object
+                    required: [resourceUri, mimeType, html, csp, prefersBorder]
+                    properties:
+                      resourceUri:
+                        type: string
+                      mimeType:
+                        type: string
+                        enum: ['text/html;profile=mcp-app']
+                      html:
+                        type: string
+                        description: Third-party HTML, at most 512 KiB; not sanitised
+                      csp:
+                        nullable: true
+                        type: object
+                        description: The server's CSP reduced to these lists (at most 20 entries each, `http(s)`/`ws(s)` origins only)
+                        properties:
+                          connectDomains: { type: array, items: { type: string } }
+                          resourceDomains: { type: array, items: { type: string } }
+                          frameDomains: { type: array, items: { type: string } }
+                          baseUriDomains: { type: array, items: { type: string } }
+                      prefersBorder:
+                        type: boolean
+                        nullable: true
+                  toolResult:
+                    type: object
+                    description: The kept `result` of a matching call (only with `arguments`, only when one was kept), as the MCP server sent it
+        '400':
+          description: Invalid body (`{"error":"invalid_request"}`)
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Unknown service, or the project is not listed for it (`{"error":"unknown_target"}`)
+        '409':
+          description: No usable credential (`{"error":"not_connected"}`)
+        '429':
+          description: Four app-view requests are already in flight (`{"error":"busy"}`)
+        '502':
+          description: Upstream error, invalid answer or a size limit exceeded (`{"error":"upstream_failed"}`)
+        '503':
+          description: MCP connections are not configured (`{"error":"unavailable"}`)
+        '504':
+          description: No result within 25 s (`{"error":"timeout"}`)
+
+  /api/admin/mcp-connections/app-tool-call:
+    post:
+      operationId: callMcpAppTool
+      summary: Call a tool of a connected MCP service on behalf of an MCP App view
+      description: |
+        The relay checks that `viewTool` has a `ui://` view and that `tool` is listed by the same service and visible
+        to apps (`_meta.ui.visibility` absent or containing `"app"`), then sends one `tools/call` with the project's
+        token. Every response has `Cache-Control: no-store`; errors are the fixed codes below, never upstream text.
+        The audit entry holds service, project, `viewTool` and `tool`, never the arguments or the result.
+      tags: [admin]
+      security:
+        - ApiToken: []
+        - AdminToken: []
+      requestBody:
+        required: true
+        description: At most 96 KB
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [service, project, viewTool, tool, arguments]
+              additionalProperties: false
+              properties:
+                service:
+                  type: string
+                project:
+                  type: string
+                viewTool:
+                  type: string
+                  pattern: '^[A-Za-z0-9_.\-/]{1,128}$'
+                tool:
+                  type: string
+                  pattern: '^[A-Za-z0-9_.\-/]{1,128}$'
+                arguments:
+                  type: object
+                  description: At most 64 KB serialized
+      responses:
+        '200':
+          description: The tool's result
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [result]
+                properties:
+                  result:
+                    type: object
+                    description: The `CallToolResult` reduced to these fields; at most 2 MiB
+                    properties:
+                      content: { type: array, items: { type: object } }
+                      structuredContent: { type: object }
+                      isError: { type: boolean }
+        '400':
+          description: Invalid body, names or arguments (`{"error":"invalid_request"}`)
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: "`tool` is not listed or not visible to apps (`{\"error\":\"tool_not_allowed\"}`)"
+        '404':
+          description: "`viewTool` has no `ui://` view (`{\"error\":\"no_view\"}`), or the service or project is unknown (`{\"error\":\"unknown_service\"}`)"
+        '409':
+          description: No usable credential (`{"error":"not_connected"}`)
+        '429':
+          description: Four app-view or app-tool-call requests are already in flight (`{"error":"busy"}`)
+        '502':
+          description: Upstream error or invalid answer (`{"error":"upstream_failed"}`), or a result over 2 MiB (`{"error":"result_too_large"}`)
+        '503':
+          description: MCP connections are not configured (`{"error":"unavailable"}`)
+        '504':
+          description: No result within 60 s (`{"error":"timeout"}`)
 
   /api/admin/tools/{name}:
     post:
@@ -2413,10 +2599,26 @@ paths:
       operationId: mcpPost
       summary: MCP — initialize or send a message
       description: |
-        MCP Streamable HTTP transport endpoint. A new session is created on the
-        first POST (must be an `initialize` request). Subsequent requests must
-        include either a `sessionId` query parameter or the `Mcp-Session-Id`
-        header.
+        MCP Streamable HTTP transport endpoint. It serves both protocol eras on
+        the same route, chosen per request after bearer-token authentication.
+
+        **2025 (sessionful):** a new session is created on the first POST (must
+        be an `initialize` request). Subsequent requests must include either a
+        `sessionId` query parameter or the `Mcp-Session-Id` header. Logging works
+        as before: the server advertises `logging` and sends
+        `notifications/message` on the session's stream.
+
+        **2026-07-28 (stateless):** a request that carries the per-request
+        `params._meta` envelope (`io.modelcontextprotocol/protocolVersion` and
+        `.../clientCapabilities`) is served without `initialize`, without
+        `Mcp-Session-Id` and without a GET stream; `server/discover` is
+        available and results carry `resultType`. Logging is deprecated in this
+        era: `notifications/message` is sent on the request's own response
+        stream only when the request sets
+        `_meta["io.modelcontextprotocol/logLevel"]`, and only at or above that
+        level. Without it the call result is unchanged and the output goes only
+        to the controller's stderr. This lane has no `subscriptions/listen` and
+        no list-changed stream. `tools/list` returns tools sorted by name.
 
         Responses may be `application/json` (single response) or
         `text/event-stream` (streamed SSE responses).
@@ -2500,7 +2702,9 @@ paths:
       summary: MCP — open SSE stream for an existing session
       description: |
         Opens a long-lived Server-Sent Events stream for an existing MCP
-        session. The session must have been created with a POST first.
+        session. The session must have been created with a POST first. Only the
+        2025 sessionful lane has this stream; the 2026-07-28 lane is stateless
+        and has no `subscriptions/listen`.
 
         Note: Claude Code does not send `Accept: text/event-stream` on this
         request; the server accepts it anyway for compatibility.

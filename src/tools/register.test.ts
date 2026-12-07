@@ -4,9 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { logger } from "../logger.js";
+import * as compose from "../compose/client.js";
+import * as utils from "../utils.js";
 import type { ServiceInfo } from "./schemas.js";
 
 import {
+    afterMergeHookTimeoutSeconds,
     branchActionCheckout,
     buildProvisionEnv,
     getPsCached,
@@ -23,14 +26,19 @@ import {
     mergeIntoCleanDefaultCheckout,
     parseWorktreeHookData,
     pushLinkedRepository,
+    registerTools,
     relayTokenHostnames,
     resolveAgentRelayHostnames,
     runBestEffortLifecycleStep,
     isBenignStopError,
+    runAfterMergeHook,
     runWorktreeHook,
+    runWorktreeTeardown,
     runRemoteGitCommand,
     scopeRepositoryCommand,
     strictWorktreeHooksEnabled,
+    worktreeHookMergeCheckEnabled,
+    worktreeHookMergeCheckTimeoutSeconds,
     worktreeListText,
     worktreeSlug,
 } from "./register.js";
@@ -182,6 +190,18 @@ describe("worktree hook contract", () => {
         expect(strictWorktreeHooksEnabled({})).toBe(false);
     });
 
+    it("parses pre-merge hook check toggle and timeout from stack env", () => {
+        expect(worktreeHookMergeCheckEnabled({})).toBe(true);
+        expect(worktreeHookMergeCheckEnabled({ WORKTREE_HOOK_MERGE_CHECK: "1" })).toBe(true);
+        expect(worktreeHookMergeCheckEnabled({ WORKTREE_HOOK_MERGE_CHECK: "0" })).toBe(false);
+        expect(worktreeHookMergeCheckEnabled({ WORKTREE_HOOK_MERGE_CHECK: " 0 " })).toBe(false);
+        expect(worktreeHookMergeCheckTimeoutSeconds({})).toBe(900);
+        expect(worktreeHookMergeCheckTimeoutSeconds({ WORKTREE_HOOK_MERGE_CHECK_TIMEOUT_SECONDS: "120" })).toBe(120);
+        expect(worktreeHookMergeCheckTimeoutSeconds({ WORKTREE_HOOK_MERGE_CHECK_TIMEOUT_SECONDS: "0" })).toBe(900);
+        expect(worktreeHookMergeCheckTimeoutSeconds({ WORKTREE_HOOK_MERGE_CHECK_TIMEOUT_SECONDS: "-5" })).toBe(900);
+        expect(worktreeHookMergeCheckTimeoutSeconds({ WORKTREE_HOOK_MERGE_CHECK_TIMEOUT_SECONDS: "30s" })).toBe(900);
+    });
+
     it("parses structured hook data without requiring clean stdout", () => {
         expect(parseWorktreeHookData([
             "hook progress",
@@ -213,6 +233,294 @@ describe("worktree hook contract", () => {
             { WT_ACTION: "pre_merge" },
             true,
         )).rejects.toThrow("CONFLICT (linked demo-app/ai)");
+    });
+
+    it("omits repository patch diffs from the linked-repositories merge log while keeping them in the tool result and preserving text fallback", async () => {
+        type BranchHandler = (args: Record<string, unknown>, extra: unknown) => Promise<{ isError?: boolean; content: { text: string }[] }>;
+        const handlers = new Map<string, BranchHandler>();
+        const prevEnableGit = process.env.ENABLE_SANDBOX_GIT;
+        process.env.ENABLE_SANDBOX_GIT = "1";
+        registerTools(
+            { tool: (name: string, _d: string, _s: unknown, cb: BranchHandler) => { handlers.set(name, cb); } } as unknown as Parameters<typeof registerTools>[0],
+            false,
+        );
+
+        const patchDiff = "diff --git a/src/a.php b/src/a.php\n+added line\n";
+        const hookPayload = {
+            repositories: [{
+                name: "demo-app/billing",
+                path: "vendor/demo-app/billing",
+                localRepo: "/host/billing",
+                base: "develop",
+                branch: "task1",
+                merge_commit: "abc1234",
+                files: [{ path: "src/a.php", additions: 1, deletions: 0 }],
+                patch: patchDiff,
+            }],
+            summary: "merged 1 linked repo",
+        };
+        const longPlainOutput = `${"x".repeat(2100)}END_OF_HOOK_LOG`;
+        const nonObjectJsonOutput = `hook progress\nCARAPA_HOOK_RESULT="just-a-string"`;
+
+        let currentHookStdout = `CARAPA_HOOK_RESULT=${JSON.stringify(hookPayload)}\n`;
+        const infoCalls: unknown[][] = [];
+        const infoSpy = spyOn(logger, "info").mockImplementation((...args: unknown[]) => {
+            infoCalls.push(args);
+        });
+        const execSpy = spyOn(compose, "execInService").mockImplementation((async (_s: string, _svc: string, cmd: string) => {
+            if (cmd.includes("worktree-merge.sh")) return { code: 0, stdout: currentHookStdout, stderr: "" };
+            const absent = cmd.match(/__WT_HOOK_ABSENT_[A-Za-z0-9_]+__/);
+            if (absent) return { code: 0, stdout: `${absent[0]}\n`, stderr: "" };
+            if (cmd.includes("--show-toplevel")) return { code: 0, stdout: "/repo\n", stderr: "" };
+            if (cmd.includes("merge-base --is-ancestor")) return { code: 1, stdout: "", stderr: "" };
+            if (cmd.includes("rev-list") && cmd.includes("--count")) return { code: 0, stdout: "1\n", stderr: "" };
+            if (cmd.includes("rev-parse --verify")) return { code: 0, stdout: "0123456789abcdef0123456789abcdef01234567\n", stderr: "" };
+            if (cmd.includes("rev-parse HEAD")) return { code: 0, stdout: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n", stderr: "" };
+            return { code: 0, stdout: "", stderr: "" };
+        }) as unknown as typeof compose.execInService);
+        const stackSpy = spyOn(utils, "resolveStackAndProject").mockResolvedValue(
+            { stackPath: "/nonexistent-stack", projectName: "p" } as Awaited<ReturnType<typeof utils.resolveStackAndProject>>,
+        );
+        const mergeArgs = {
+            name: "s",
+            action: "merge",
+            branch: "task1",
+            base: "develop",
+            localRepo: "/repo",
+            worktreePath: ".worktrees/task1",
+        };
+        const findLinkedLog = () => infoCalls.find(
+            (call) => call[1] === "[sandbox_branch:merge] linked repositories merged",
+        );
+
+        try {
+            // 1. Structured JSON hook result: log drops patch, tool result keeps patch.
+            const jsonRes = await handlers.get("sandbox_branch")!(mergeArgs, {});
+            expect(jsonRes.isError).toBeUndefined();
+            const jsonBody = JSON.parse(jsonRes.content[0]!.text) as {
+                merged: boolean;
+                repositories: Array<Record<string, unknown>>;
+            };
+            expect(jsonBody.merged).toBe(true);
+            expect(jsonBody.repositories).toEqual([{
+                name: "demo-app/billing",
+                path: "vendor/demo-app/billing",
+                base: "develop",
+                branch: "task1",
+                merge_commit: "abc1234",
+                files: [{ path: "src/a.php", additions: 1, deletions: 0 }],
+                patch: patchDiff,
+            }]);
+
+            const jsonLog = findLinkedLog();
+            expect(jsonLog).toBeDefined();
+            expect(jsonLog![0]).toEqual({
+                branch: "task1",
+                nested: {
+                    summary: "merged 1 linked repo",
+                    repositories: [{
+                        name: "demo-app/billing",
+                        path: "vendor/demo-app/billing",
+                        localRepo: "/host/billing",
+                        base: "develop",
+                        branch: "task1",
+                        merge_commit: "abc1234",
+                        files: [{ path: "src/a.php", additions: 1, deletions: 0 }],
+                    }],
+                },
+            });
+            expect(JSON.stringify(jsonLog![0])).not.toContain('"patch"');
+
+            // 2. Non-JSON hook output: text fallback stays capped to last 2000 chars.
+            infoCalls.length = 0;
+            currentHookStdout = `${longPlainOutput}\n`;
+            const plainRes = await handlers.get("sandbox_branch")!(mergeArgs, {});
+            expect(plainRes.isError).toBeUndefined();
+            const plainLog = findLinkedLog();
+            expect(plainLog).toBeDefined();
+            expect(plainLog![0]).toEqual({
+                branch: "task1",
+                nested: longPlainOutput.slice(-2000),
+            });
+
+            // 3. Non-object JSON hook output: falls back to output.slice(-2000).
+            infoCalls.length = 0;
+            currentHookStdout = `${nonObjectJsonOutput}\n`;
+            const nonObjRes = await handlers.get("sandbox_branch")!(mergeArgs, {});
+            expect(nonObjRes.isError).toBeUndefined();
+            const nonObjLog = findLinkedLog();
+            expect(nonObjLog).toBeDefined();
+            expect(nonObjLog![0]).toEqual({
+                branch: "task1",
+                nested: nonObjectJsonOutput.slice(-2000),
+            });
+        } finally {
+            infoSpy.mockRestore();
+            execSpy.mockRestore();
+            stackSpy.mockRestore();
+            if (prevEnableGit === undefined) delete process.env.ENABLE_SANDBOX_GIT;
+            else process.env.ENABLE_SANDBOX_GIT = prevEnableGit;
+        }
+    });
+});
+
+describe("after-merge hook contract", () => {
+    it("runs in the repository root under timeout without WT_PATH and returns failures instead of throwing", async () => {
+        expect(afterMergeHookTimeoutSeconds({})).toBe(300);
+        expect(afterMergeHookTimeoutSeconds({ AFTER_MERGE_HOOK_TIMEOUT_SECONDS: "45" })).toBe(45);
+        expect(afterMergeHookTimeoutSeconds({ AFTER_MERGE_HOOK_TIMEOUT_SECONDS: "0" })).toBe(300);
+        expect(afterMergeHookTimeoutSeconds({ AFTER_MERGE_HOOK_TIMEOUT_SECONDS: "-5" })).toBe(300);
+        expect(afterMergeHookTimeoutSeconds({ AFTER_MERGE_HOOK_TIMEOUT_SECONDS: "45s" })).toBe(300);
+
+        const execGit = async () => ({ stdout: "/repo\n" });
+        const seen: Array<{ cmd: string; env?: Record<string, string> }> = [];
+        const baseEnv = {
+            ...buildProvisionEnv({ PROVISION_DB_HOST: "mariadb" }, "feat/migrate"),
+            WT_ACTION: "after_merge",
+            WT_BASE_BRANCH: "develop",
+            WT_PATH: "/repo/.worktrees/feat-migrate",
+        };
+
+        const okResult = await runAfterMergeHook(
+            execGit,
+            async (cmd, env) => {
+                seen.push({ cmd, env });
+                return { code: 0, stdout: "migrated\n", stderr: "" };
+            },
+            baseEnv,
+            45,
+        );
+        expect(okResult).toEqual({ present: true, ok: true, output: "migrated" });
+        expect(seen[0]?.cmd).toContain("cd '/repo' && ");
+        expect(seen[0]?.cmd).not.toContain(".worktrees");
+        expect(seen[0]?.cmd).toContain("[ -f .agent/after-merge.sh ] && [ -r .agent/after-merge.sh ]");
+        expect(seen[0]?.cmd).toContain("exec timeout -k 5 45 sh .agent/after-merge.sh");
+        expect(seen[0]?.env).toEqual({
+            PROVISION_DB_HOST: "mariadb",
+            WT_BRANCH: "feat/migrate",
+            WT_SLUG: "feat_migrate",
+            WT_ACTION: "after_merge",
+            WT_BASE_BRANCH: "develop",
+        });
+
+        const failed = await runAfterMergeHook(
+            execGit,
+            async () => ({ code: 7, stdout: "", stderr: "migration failed\n" }),
+            baseEnv,
+            45,
+        );
+        expect(failed).toEqual({ present: true, ok: false, output: "migration failed" });
+
+        const noisy = `${"x".repeat(2500)}TAIL_MARKER`;
+        const timedOut = await runAfterMergeHook(
+            execGit,
+            async () => ({ code: 124, stdout: noisy, stderr: "" }),
+            baseEnv,
+            45,
+        );
+        expect(timedOut.present).toBe(true);
+        expect(timedOut.ok).toBe(false);
+        expect(timedOut.output).toContain("timed out after 45s");
+        expect(timedOut.output.endsWith("TAIL_MARKER")).toBe(true);
+        expect(timedOut.output.length).toBeLessThanOrEqual(2000);
+    });
+
+    it("checks out baseBranch before after-merge.sh in worktree mode when nothing is left to merge", async () => {
+        type BranchHandler = (args: Record<string, unknown>, extra: unknown) => Promise<{ isError?: boolean; content: { text: string }[] }>;
+        const handlers = new Map<string, BranchHandler>();
+        const prevEnableGit = process.env.ENABLE_SANDBOX_GIT;
+        process.env.ENABLE_SANDBOX_GIT = "1";
+        registerTools(
+            { tool: (name: string, _d: string, _s: unknown, cb: BranchHandler) => { handlers.set(name, cb); } } as unknown as Parameters<typeof registerTools>[0],
+            false,
+        );
+        const commands: string[] = [];
+        const execSpy = spyOn(compose, "execInService").mockImplementation((async (_s: string, _svc: string, cmd: string) => {
+            commands.push(cmd);
+            if (cmd.includes("after-merge.sh")) return { code: 2, stdout: "", stderr: "migrate failed\n" };
+            const absent = cmd.match(/__WT_HOOK_ABSENT_[A-Za-z0-9_]+__/);
+            if (absent) return { code: 0, stdout: `${absent[0]}\n`, stderr: "" };
+            if (cmd.includes("--show-toplevel")) return { code: 0, stdout: "/repo\n", stderr: "" };
+            if (cmd.includes("merge-base --is-ancestor")) return { code: 0, stdout: "", stderr: "" };
+            return { code: 0, stdout: "", stderr: "" };
+        }) as unknown as typeof compose.execInService);
+        const stackSpy = spyOn(utils, "resolveStackAndProject").mockResolvedValue(
+            { stackPath: "/nonexistent-stack", projectName: "p" } as Awaited<ReturnType<typeof utils.resolveStackAndProject>>,
+        );
+        try {
+            const result = await handlers.get("sandbox_branch")!({
+                name: "s",
+                action: "merge",
+                branch: "task1",
+                base: "develop",
+                localRepo: "/repo",
+                worktreePath: ".worktrees/task1",
+            }, {});
+            expect(result.isError).toBeUndefined();
+            const body = JSON.parse(result.content[0]!.text) as {
+                merged: boolean;
+                mergeCommit: string | null;
+                afterMerge: { present: boolean; ok: boolean; output: string };
+            };
+            expect(body.merged).toBe(true);
+            expect(body.mergeCommit).toBeNull();
+            expect(body.afterMerge).toEqual({ present: true, ok: false, output: "migrate failed" });
+
+            const checkoutIdx = commands.findIndex((c) => c.includes("checkout 'develop'"));
+            const afterMergeIdx = commands.findIndex((c) => c.includes("after-merge.sh"));
+            const cleanupIdx = commands.findIndex((c) => c.includes("worktree remove") || c.includes("branch -D"));
+            expect(checkoutIdx).toBeGreaterThanOrEqual(0);
+            expect(afterMergeIdx).toBeGreaterThan(checkoutIdx);
+            expect(cleanupIdx).toBeGreaterThan(afterMergeIdx);
+        } finally {
+            execSpy.mockRestore();
+            stackSpy.mockRestore();
+            if (prevEnableGit === undefined) delete process.env.ENABLE_SANDBOX_GIT;
+            else process.env.ENABLE_SANDBOX_GIT = prevEnableGit;
+        }
+    });
+});
+
+describe("worktree teardown with a missing directory", () => {
+    const execGit = async () => ({ stdout: "/repo\n" });
+
+    it("skips the hook and succeeds under strict hooks when the worktree dir is gone", async () => {
+        const commands: string[] = [];
+        const result = await runWorktreeTeardown(
+            execGit,
+            async (cmd) => {
+                commands.push(cmd);
+                return cmd.startsWith("[ -d ") ? { code: 1, stdout: "", stderr: "" } : { code: 1, stdout: "", stderr: "cd failed" };
+            },
+            ".worktrees/task",
+            { WT_ACTION: "remove" },
+            true,
+        );
+        expect(result).toEqual({ present: false, ok: true, output: "" });
+        expect(commands).toEqual(["[ -d '/repo/.worktrees/task' ]"]);
+    });
+
+    it("still throws when a present teardown hook fails under strict hooks", async () => {
+        expect(runWorktreeTeardown(
+            execGit,
+            async (cmd) => cmd.startsWith("[ -d ")
+                ? { code: 0, stdout: "", stderr: "" }
+                : { code: 3, stdout: "", stderr: "drop db failed" },
+            ".worktrees/task",
+            { WT_ACTION: "remove" },
+            true,
+        )).rejects.toThrow("drop db failed");
+    });
+
+    it("keeps a strict setup hook failing when the directory is missing", async () => {
+        expect(runWorktreeHook(
+            execGit,
+            async () => ({ code: 1, stdout: "", stderr: "cd: No such file or directory" }),
+            ".worktrees/task",
+            "worktree-setup.sh",
+            {},
+            true,
+        )).rejects.toThrow("No such file or directory");
     });
 });
 
@@ -273,7 +581,12 @@ describe("default checkout merge preservation", () => {
             execGit: async (command) => git(repo, command),
         });
 
-        expect(result).toEqual({ merged: true, pushed: false, output: "Merged" });
+        expect(result).toEqual({
+            merged: true,
+            pushed: false,
+            output: "Merged",
+            mergeCommit: expectGit(repo, "rev-parse HEAD"),
+        });
         expect(fs.readFileSync(path.join(repo, "task.txt"), "utf8")).toBe("task branch\n");
         expect(expectGit(repo, "rev-parse --abbrev-ref HEAD")).toBe("develop");
     });
@@ -317,7 +630,12 @@ describe("default checkout merge preservation", () => {
             execGit: async (command) => git(repo, command),
         });
 
-        expect(result).toEqual({ merged: true, pushed: false, output: "Merged" });
+        expect(result).toEqual({
+            merged: true,
+            pushed: false,
+            output: "Merged",
+            mergeCommit: expectGit(repo, "rev-parse HEAD"),
+        });
     });
 
     it("rejects an untracked file before merge and leaves it in place", async () => {
@@ -375,6 +693,97 @@ describe("default checkout merge preservation", () => {
         expect(commands.some((command) => command.startsWith("stash "))).toBe(false);
         expect(expectGit(repo, "status --porcelain")).toBe("");
         expect(fs.readFileSync(path.join(repo, "tracked.txt"), "utf8")).toBe("develop version\n");
+    });
+
+    it("returns the merge commit SHA captured before after-merge.sh commits, and null with a warning if HEAD cannot be read", async () => {
+        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "carapa-merge-commit-"));
+        const homeDir = path.join(tmpRoot, "home");
+        fs.mkdirSync(homeDir, { recursive: true });
+        repo = createMergeRepo();
+        fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+        fs.writeFileSync(
+            path.join(repo, ".agent/after-merge.sh"),
+            "#!/bin/sh\nset -eu\necho built > built.txt\ngit add built.txt\ngit commit -m 'chore: after-merge'\n",
+        );
+        expectGit(repo, "add .agent/after-merge.sh");
+        expectGit(repo, "commit -m 'add after-merge hook'");
+
+        type BranchHandler = (args: Record<string, unknown>, extra: unknown) => Promise<{ isError?: boolean; content: { text: string }[] }>;
+        const handlers = new Map<string, BranchHandler>();
+        const prevEnableGit = process.env.ENABLE_SANDBOX_GIT;
+        process.env.ENABLE_SANDBOX_GIT = "1";
+        registerTools(
+            { tool: (name: string, _d: string, _s: unknown, cb: BranchHandler) => { handlers.set(name, cb); } } as unknown as Parameters<typeof registerTools>[0],
+            false,
+        );
+        const execSpy = spyOn(compose, "execInService").mockImplementation((async (
+            _s: string,
+            _svc: string,
+            cmd: string,
+            _p?: string,
+            _onLog?: (chunk: string) => void,
+            _signal?: AbortSignal,
+            extraEnv?: Record<string, string>,
+        ) => {
+            const env: Record<string, string | undefined> = { ...process.env, HOME: homeDir, ...extraEnv };
+            delete env.GIT_DIR;
+            delete env.GIT_WORK_TREE;
+            delete env.GIT_INDEX_FILE;
+            const r = spawnSync("sh", ["-c", cmd], { cwd: repo, encoding: "utf8", env });
+            return { code: r.status ?? 1, stdout: r.stdout || "", stderr: r.stderr || "" };
+        }) as unknown as typeof compose.execInService);
+        const stackSpy = spyOn(utils, "resolveStackAndProject").mockResolvedValue(
+            { stackPath: "/nonexistent-stack", projectName: "p" } as Awaited<ReturnType<typeof utils.resolveStackAndProject>>,
+        );
+        const warnSpy = spyOn(logger, "warn").mockImplementation(() => {});
+        try {
+            const result = await handlers.get("sandbox_branch")!({
+                name: "s",
+                action: "merge",
+                branch: "task",
+                base: "develop",
+                localRepo: repo,
+            }, {});
+            expect(result.isError).toBeUndefined();
+            const body = JSON.parse(result.content[0]!.text) as {
+                merged: boolean;
+                mergeCommit: string | null;
+                afterMerge: { present: boolean; ok: boolean; output: string };
+            };
+            const headAfter = expectGit(repo, "rev-parse HEAD");
+            const mergeSha = expectGit(repo, "rev-parse HEAD~1");
+            expect(body.merged).toBe(true);
+            expect(body.afterMerge.present).toBe(true);
+            expect(body.afterMerge.ok).toBe(true);
+            expect(headAfter).not.toBe(mergeSha);
+            expect(body.mergeCommit).toMatch(/^[0-9a-f]{40}$/);
+            expect(body.mergeCommit).toBe(mergeSha);
+            expect(expectGit(repo, "log -1 --format=%s")).toBe("chore: after-merge");
+            expect(expectGit(repo, "log -1 --format=%s HEAD~1")).toBe("merge: task");
+
+            const shaFailRepo = createMergeRepo();
+            try {
+                warnSpy.mockClear();
+                const fallback = await mergeIntoCleanDefaultCheckout({
+                    branch: "task",
+                    baseBranch: "develop",
+                    execGit: async (command) => command === "rev-parse HEAD"
+                        ? { code: 128, stdout: "", stderr: "fatal: rev-parse failed" }
+                        : git(shaFailRepo, command),
+                });
+                expect(fallback).toEqual({ merged: true, pushed: false, output: "Merged", mergeCommit: null });
+                expect(warnSpy.mock.calls.some(([, msg]) => msg === "[sandbox_branch:merge] could not read merge commit SHA")).toBe(true);
+            } finally {
+                fs.rmSync(shaFailRepo, { recursive: true, force: true });
+            }
+        } finally {
+            warnSpy.mockRestore();
+            execSpy.mockRestore();
+            stackSpy.mockRestore();
+            fs.rmSync(tmpRoot, { recursive: true, force: true });
+            if (prevEnableGit === undefined) delete process.env.ENABLE_SANDBOX_GIT;
+            else process.env.ENABLE_SANDBOX_GIT = prevEnableGit;
+        }
     });
 });
 
@@ -600,6 +1009,48 @@ describe("sandbox_branch commit repository scoping", () => {
         expect(containerRepoPathFromMounts("/home/user/repos/other", mounts, { volume: "carapa-mount-bbb", subpath: "other" })).toBeUndefined();
     });
 
+    it("maps a repo mounted twice to the writable mount, whatever the inspect order", () => {
+        // A sandbox can expose the same repository read-write and read-only
+        // (e.g. /workspace/llama-cpp and /workspace/llama.cpp-qwen38). Git run
+        // through the read-only one fails mid-checkout.
+        const readOnly = { Type: "volume", Name: "carapa-mount-ccc", Source: "/var/lib/docker/volumes/carapa-mount-ccc/_data", Destination: "/workspace/repo-ro", RW: false };
+        const writable = { Type: "volume", Name: "carapa-mount-ccc", Source: "/var/lib/docker/volumes/carapa-mount-ccc/_data", Destination: "/workspace/repo", RW: true };
+        const hostMounts = [
+            { Type: "volume", Source: "carapa-mount-ccc", Target: "/workspace/repo-ro", VolumeOptions: { Subpath: "repo" } },
+            { Type: "volume", Source: "carapa-mount-ccc", Target: "/workspace/repo", VolumeOptions: { Subpath: "repo" } },
+        ];
+        const pinned = { volume: "carapa-mount-ccc", subpath: "repo" };
+        for (const order of [[readOnly, writable], [writable, readOnly]]) {
+            expect(containerRepoPathFromMounts("/home/user/repo", withVolumeSubpaths(order, hostMounts), pinned)).toBe("/workspace/repo");
+        }
+        const binds = [
+            { Type: "bind", Source: "/home/user/repo", Destination: "/workspace/repo-ro", RW: false },
+            { Type: "bind", Source: "/home/user/repo", Destination: "/workspace/repo", RW: true },
+        ];
+        expect(containerRepoPathFromMounts("/home/user/repo", binds)).toBe("/workspace/repo");
+        expect(containerRepoPathFromMounts("/home/user/repo", [...binds].reverse())).toBe("/workspace/repo");
+        // With only a read-only mount, it is still the path (reads keep working).
+        expect(containerRepoPathFromMounts("/home/user/repo", [binds[0]])).toBe("/workspace/repo-ro");
+    });
+
+    it("refuses to switch branches when the index holds staged changes", async () => {
+        const commands: string[] = [];
+        const result = await commitSandboxBranch({
+            branch: "task-branch",
+            message: "feat: task",
+            repoPath: "/workspace/repo",
+            execGit: async (command) => {
+                commands.push(command);
+                if (command.endsWith("symbolic-ref --quiet --short HEAD")) return { code: 0, stdout: "next\n", stderr: "" };
+                if (command.endsWith("diff --cached --quiet")) return { code: 1, stdout: "", stderr: "" };
+                return { code: 0, stdout: "", stderr: "" };
+            },
+        });
+
+        expect("error" in result && result.error).toContain("refusing to switch from next to task-branch");
+        expect(commands.some((c) => c.includes(" checkout ") || c.includes(" add ") || c.includes(" commit "))).toBe(false);
+    });
+
     it("scopes every main working-tree command to a nested repository", async () => {
         const commands: string[] = [];
         const result = await commitSandboxBranch({
@@ -617,6 +1068,7 @@ describe("sandbox_branch commit repository scoping", () => {
         expect(result).toEqual({ committed: true, message: "fix: nested repo" });
         expect(commands).toEqual([
             "-C '/var/www/easyonline/easyonline-sites' symbolic-ref --quiet --short HEAD",
+            "-C '/var/www/easyonline/easyonline-sites' diff --cached --quiet",
             "-C '/var/www/easyonline/easyonline-sites' checkout develop",
             "-C '/var/www/easyonline/easyonline-sites' status --porcelain",
             "-C '/var/www/easyonline/easyonline-sites' add -- .",
@@ -694,6 +1146,42 @@ describe("first commit", () => {
             expect(result).toEqual({ committed: true, message: "feat: routes" });
             expect(expectGit(repo, "ls-tree -r --name-only HEAD").split("\n").sort())
                 .toEqual(["app/routes/$id.tsx", "app/routes/it's `x`.tsx"]);
+        } finally {
+            fs.rmSync(repo, { recursive: true, force: true });
+        }
+    });
+
+    it("never commits the other branch's files after a checkout failed half-way", async () => {
+        // A checkout through a read-only path rewrote the index to the task's
+        // tree but left HEAD and the files on the default branch. A retried
+        // commit used to switch (carrying the stale files) and commit them,
+        // reverting the task's whole change.
+        const repo = fs.mkdtempSync(path.join(os.tmpdir(), "carapa-half-checkout-"));
+        try {
+            expectGit(repo, "init -b next");
+            expectGit(repo, "config user.name 'Carapa Test'");
+            expectGit(repo, "config user.email carapa@ex.test");
+            fs.writeFileSync(path.join(repo, "a.txt"), "base\n");
+            expectGit(repo, "add .");
+            expectGit(repo, "commit -m base");
+            expectGit(repo, "checkout -b task");
+            fs.writeFileSync(path.join(repo, "a.txt"), "port\n");
+            fs.writeFileSync(path.join(repo, "b.txt"), "new\n");
+            expectGit(repo, "add .");
+            expectGit(repo, "commit -m port");
+            const taskHead = expectGit(repo, "rev-parse task");
+            expectGit(repo, "checkout next");
+            // The state the failed checkout left behind.
+            expectGit(repo, "read-tree task");
+
+            const result = await commitSandboxBranch({
+                branch: "task", message: "feat: task", repoPath: repo,
+                execGit: async (command) => git(repo, command),
+            });
+
+            expect("error" in result && result.error).toContain("refusing to switch from next to task");
+            expect(expectGit(repo, "rev-parse task")).toBe(taskHead);
+            expect(expectGit(repo, "symbolic-ref --short HEAD")).toBe("next");
         } finally {
             fs.rmSync(repo, { recursive: true, force: true });
         }

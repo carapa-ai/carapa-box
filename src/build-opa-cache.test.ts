@@ -18,6 +18,8 @@ function setup(): { stack: string; bin: string; curlLog: string } {
     mkdirSync(join(stack, "config", "policies"), { recursive: true });
     mkdirSync(bin, { recursive: true });
     copyFileSync(buildScript, join(stack, "build.sh"));
+    // build.sh refuses to run without the .env its Compose service reads.
+    writeFileSync(join(stack, ".env"), "");
     const config = JSON.stringify({ services: { "carapa-box": { volumes: [{ target: "/app/config", source: join(stack, "config") }] } } });
     writeFileSync(join(bin, "docker"), `#!/bin/bash\nif [[ "$1 $2" == "compose config" ]]; then echo '${config}'; fi\nexit 0\n`);
     writeFileSync(

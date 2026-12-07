@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-07
+
+### Added
+- Published images on Docker Hub: `scripts/publish-images.sh` tags the locally built Box, OPA, egress-proxy and CarapaBot images as `<namespace>/<image>:<version>` and pushes them; `bin/quick-install.sh --images prebuilt` pulls them instead of building
+- `bin/quick-install.sh`: stand-alone installer for CarapaBox without CarapaBoard (controller, egress proxy, carapa-bot image and harnesses; idempotent; runs from a checkout or via `curl | bash`)
+- `sandbox_code_host` (off by default) lets CarapaBoard comment on and close GitLab/GitHub issues, open a merge or pull request and read its state and comments, report the token's own user, and check a forge user's write access (`author_permission`). It uses the project's GitLab/GitHub integration for the calls that integration allows
+- `sandbox_start` accepts a list of project folders and mounts each read-only at `/workspace/projects/<name>`
+- `sandbox_branch merge` returns the merge commit SHA and runs an optional project hook `.agent/after-merge.sh` in the default checkout; on strict stacks it refuses a branch that changes the worktree hooks when the setup hook fails on a fresh worktree of the merge result
+- `sandbox_worktree`: the setup hook can read the worktree's preview URL, and a failed setup of a new worktree leaves no worktree or branch behind
+- Remote MCP services: admins add, change and remove them through the admin API; a service can use a pasted bearer token instead of OAuth; OAuth sign-in can return to the Board page that started it; every agent run gets the remote MCP services its project may use (Pi and OpenCode included)
+- MCP Apps: Board can fetch a connected service's app view and run app-visible tool calls through Box; api-relay keeps recent app tool results for the view
+- api-relay answers a remote MCP server's form request with the user's own answer from Board (opt-in per OAuth service), so a sandbox agent cannot confirm on the user's behalf
+- MCP 2026-07-28: Box's HTTP MCP endpoint answers stateless 2026 clients next to the unchanged 2025 session lane; the relay forwards the 2026 request headers and fetches app views with the 2026 handshake first
+- Question forms: Antigravity and Cursor questions wait for the user's answer in a Board form and continue in the same turn; multi-select and numbered multi-question forms
+- Provider accounts: model lists for Anthropic API, OpenAI and Mistral key accounts, Claude reasoning levels, Gemini API key models for Direct, Pi and Oh My Pi, and a report of which sign-in CLIs are installed
+- `relay_private_hosts` network option lets the api-relay reach a private host without opening it to other sources
+- `all_published_hosts_projects` in network policies
+- Generated nginx routes can inject the CarapaBoard App tab bridge (`NGINX_PROXY_APP_BRIDGE_ORIGIN`)
+- `sandbox_ps` and sandbox restarts report why a container died (OOM, exit code)
+- `buildCgroupParent` puts image builds under a memory-limited cgroup
+- CarapaBot: `pdftoppm` (poppler-utils) for rendering PDF pages; builds take the newest Bun release and a daily OS refresh date so cached layers cannot hold back updates
+- CarapaBot: layered `.agent/rules` reach Antigravity runs through `GEMINI.md`; Claude runs keep a tool result's `structuredContent` and `_meta`; an agent idly waiting on background tasks gets a reminder
+
+### Changed
+- CarapaBot's default image name and every bundled image reference follow `stacks/carapa-bot/VERSION`
+- Stopping or recreating the api-relay refuses new requests for about a minute at most instead of up to 15, and Box recreates a stale relay promptly
+- The CarapaBot CVE scan only reports findings; a scan that could not run is called out
+- The CarapaBot image no longer ships the Pi, Prime and OMP model lists
+
+### Fixed
+- Security: a sandbox refuses to start when its group folder was replaced by a symlink, and project mounts skip folders reached through a symlink
+- `sandbox_branch commit` never records another branch's tree after a half-failed checkout
+- The Docker events watcher runs a catch-up sweep with backoff after it restarts
+- A damaged ingress port reservation no longer affects other ports; nginx route changes are serialized, and a republished app keeps its earlier hostname
+- The controller container health check probes `/health`
+- ACP runs cancel the turn a reloaded session still holds after a sandbox restart
+- Antigravity: sign-in works with Antigravity CLI 1.5, Board MCP tools load lazily so none are dropped, and runs start in folders that have their own `GEMINI.md`
+- A Pi run whose last reply hit the output limit fails instead of completing
+- quick-install: the audit log folder belongs to the deploy user, Codex is routed through the relay, and the relay learns Box's port
+- `build.sh` stops with a clear message when the `.env` Compose needs is missing
+- Generated nginx proxy routes accept uploads up to 50 MB
+
 ## [0.1.0] - 2026-11-22
 
 First public release.

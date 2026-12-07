@@ -26,7 +26,10 @@ const MAX_PROJECT_IN_FLIGHT = 2;
 const MAX_PROJECT_TOTAL_IN_FLIGHT = 4;
 const ADMIN_RESERVED_SLOTS = 4;
 const SAFE_NAME = /^[\w-]+$/;
+const ATTEMPT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const DNS_HOST = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const STATIC_TOKEN = /^[\x21-\x7e]{8,4096}$/;
+const TOKEN_FORBIDDEN_KEYS = ['authHosts', 'clientId', 'scopes', 'clientSecretEnv', 'redirectUri'];
 
 class McpOAuthError extends Error {
   constructor(code, { terminal = false } = {}) {
@@ -63,6 +66,21 @@ function validRedirectUri(value) {
   return url.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(url.hostname);
 }
 
+/** Strict https origin (<= 255 chars, no path/query/fragment/userinfo, canonical origin). */
+export function validReturnOrigin(value) {
+  if (typeof value !== 'string' || !value || value.length > 255) return false;
+  let url;
+  try { url = new URL(value); } catch { return false; }
+  return url.protocol === 'https:' && Boolean(url.hostname) && url.origin === value &&
+    url.pathname === '/' && !url.search && !url.hash && !url.username && !url.password;
+}
+
+/** Whether a login uses the per-login Board callback redirect instead of config.redirectUri. */
+export function usesBoardCallback(config, returnOrigin) {
+  return Boolean(config && config.login !== 'token' && !config.clientId && !config.explicitRedirectUri &&
+    config.redirectUri === DEFAULT_REDIRECT_URI && validReturnOrigin(returnOrigin));
+}
+
 /** Throws on an invalid service definition; returns the normalised config. */
 export function validateMcpOAuthConfig(name, config) {
   const invalid = () => new Error('Invalid mcp-oauth service configuration');
@@ -71,6 +89,9 @@ export function validateMcpOAuthConfig(name, config) {
   if (!url || !dnsHost(url.hostname)) throw invalid();
   if (!Array.isArray(config.projects) || !config.projects.length ||
       config.projects.some(project => typeof project !== 'string' || !SAFE_NAME.test(project))) throw invalid();
+  const login = config.login === undefined ? 'oauth' : config.login;
+  if (login !== 'oauth' && login !== 'token') throw invalid();
+  if (login === 'token' && TOKEN_FORBIDDEN_KEYS.some(key => config[key] !== undefined)) throw invalid();
   const authHosts = config.authHosts === undefined ? [] : config.authHosts;
   if (!Array.isArray(authHosts) || authHosts.some(host => !dnsHost(host))) throw invalid();
   if (config.clientId !== undefined && (typeof config.clientId !== 'string' || !config.clientId)) throw invalid();
@@ -78,8 +99,10 @@ export function validateMcpOAuthConfig(name, config) {
   if (config.clientSecretEnv !== undefined && config.clientId === undefined) throw invalid();
   if (config.redirectUri !== undefined && !validRedirectUri(config.redirectUri)) throw invalid();
   if (['host', 'port', 'protocol', 'pathPrefix'].some(key => config[key] !== undefined)) throw invalid();
+  if (config.mediateElicitation !== undefined && typeof config.mediateElicitation !== 'boolean') throw invalid();
   if (config.scopes !== undefined && (!Array.isArray(config.scopes) || config.scopes.some(scope => typeof scope !== 'string' || !scope || /\s/.test(scope)))) throw invalid();
-  return { ...config, name, redirectUri: config.redirectUri || DEFAULT_REDIRECT_URI, authHosts: authHosts.map(host => host.toLowerCase()) };
+  return { ...config, name, login, redirectUri: config.redirectUri || DEFAULT_REDIRECT_URI,
+    explicitRedirectUri: config.redirectUri !== undefined, authHosts: authHosts.map(host => host.toLowerCase()) };
 }
 
 /** name -> normalised config for every mcp-oauth service across defaults and clients. */
@@ -199,7 +222,7 @@ function secretAuthMethod(methods) {
   return methods.includes('client_secret_post') ? 'client_secret_post' : 'client_secret_basic';
 }
 
-export async function register(asMeta, config, { request, readSecret = () => '' }) {
+export async function register(asMeta, config, { request, readSecret = () => '', redirectUri = config.redirectUri }) {
   if (config.clientId) {
     const clientSecret = config.clientSecretEnv ? readSecret(config.clientSecretEnv) : '';
     if (config.clientSecretEnv && !clientSecret) throw new McpOAuthError('client_secret_missing');
@@ -208,7 +231,7 @@ export async function register(asMeta, config, { request, readSecret = () => '' 
   if (!asMeta.registrationEndpoint) throw new McpOAuthError('client_registration_unavailable');
   const response = await request({ method: 'POST', url: trustedUrl(asMeta.registrationEndpoint, config).href, format: 'json',
     headers: { accept: 'application/json' }, payload: {
-      redirect_uris: [config.redirectUri], token_endpoint_auth_method: 'none',
+      redirect_uris: [redirectUri], token_endpoint_auth_method: 'none',
       grant_types: ['authorization_code', 'refresh_token'], client_name: 'CarapaBox relay' } });
   const body = response.body;
   if (![200, 201].includes(response.status) || typeof body?.client_id !== 'string' || !body.client_id) throw new McpOAuthError('client_registration_failed');
@@ -221,13 +244,13 @@ export async function register(asMeta, config, { request, readSecret = () => '' 
 
 // ── Authorization request and token endpoint ────────────────────────────────
 
-export function authorizationRequest({ config, asMeta, client }) {
+export function authorizationRequest({ config, asMeta, client, redirectUri = config.redirectUri }) {
   const state = crypto.randomBytes(32).toString('base64url');
   const verifier = crypto.randomBytes(32).toString('base64url');
   const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
   const scope = (config.scopes?.length ? config.scopes.join(' ') : '') || asMeta.challengeScope || (asMeta.scopesSupported || []).join(' ');
   const url = trustedUrl(asMeta.authorizationEndpoint, config);
-  const params = { response_type: 'code', client_id: client.clientId, redirect_uri: config.redirectUri, state,
+  const params = { response_type: 'code', client_id: client.clientId, redirect_uri: redirectUri, state,
     code_challenge: challenge, code_challenge_method: 'S256', resource: asMeta.resource ?? config.url, ...(scope ? { scope } : {}) };
   for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
   return { authorizationUrl: url.href, state, verifier, scope };
@@ -261,9 +284,9 @@ async function tokenRequest(endpoint, client, params, config, resource, { reques
     scope: typeof body.scope === 'string' ? body.scope : '' };
 }
 
-export function exchangeCode({ config, asMeta, client, code, verifier }, io) {
+export function exchangeCode({ config, asMeta, client, code, verifier, redirectUri = config.redirectUri }, io) {
   return tokenRequest(asMeta.tokenEndpoint, client, { grant_type: 'authorization_code', code,
-    redirect_uri: config.redirectUri, code_verifier: verifier }, config, asMeta.resource, io);
+    redirect_uri: redirectUri, code_verifier: verifier }, config, asMeta.resource, io);
 }
 
 export async function refresh({ config, asMeta, client, refreshToken }, io) {
@@ -299,7 +322,7 @@ export function validateCallback(value, redirectUri, state) {
 
 // ── Private file helpers (0600 files, 0700 directories, no symlinks) ────────
 
-function ensureDir(directory, root) {
+export function ensureDir(directory, root) {
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   for (let current = directory; ; current = path.dirname(current)) {
     const stat = fs.lstatSync(current);
@@ -309,18 +332,19 @@ function ensureDir(directory, root) {
 }
 
 /** `secret` files (tokens, PKCE verifiers) are sealed when credential encryption is on. */
-function writeJson(file, data, { secret = false } = {}) {
+/** Writes `data` as JSON (pretty-printed, or one compact line with `compact`; `secret` uses the credential format). */
+export function writeJson(file, data, { secret = false, compact = false } = {}) {
   const temporary = path.join(path.dirname(file), '.' + path.basename(file) + '.' + crypto.randomUUID() + '.tmp');
   try {
     const existing = fs.lstatSync(file, { throwIfNoEntry: false });
     if (existing && (existing.isSymbolicLink() || !existing.isFile())) throw new McpOAuthError('unsafe_path');
     const fd = fs.openSync(temporary, 'wx', 0o600);
-    try { fs.writeFileSync(fd, secret ? credentialText(file, data) : JSON.stringify(data, null, 2)); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    try { fs.writeFileSync(fd, secret ? credentialText(file, data) : JSON.stringify(data, null, compact ? undefined : 2)); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
     fs.renameSync(temporary, file);
   } finally { fs.rmSync(temporary, { force: true }); }
 }
 
-function readJson(file, maxBytes = 65536) {
+export function readJson(file, maxBytes = 65536) {
   let fd;
   try {
     fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
@@ -354,47 +378,98 @@ export function createMcpOAuthProcessor({ accountsDir, getServices, request: raw
    * is dropped as soon as the disk no longer holds it (new login, revoke) and retried on every read until saved.
    */
   const unsaved = new Map();
+  /** Static bearer tokens rejected by an upstream 401 (key -> token identity), in case deleting the file fails. */
+  const rejected = new Map();
+  /** Auth object -> stored token identity, so 401 invalidation never deletes a newer login. */
+  const authIdentity = new WeakMap();
   let timer;
 
   const keyOf = (service, project) => `${service}--${project}`;
   const credentialFile = key => path.join(credentialsDir, key + '.json');
-  const writeStatus = (key, state) => {
+  const tokenIdentity = credential => credential.credentialId || credential.accessToken;
+  const matchesRejected = (credential, rejectedAuth) => {
+    if (rejectedAuth === undefined) return true;
+    if (rejectedAuth && typeof rejectedAuth === 'object' && authIdentity.has(rejectedAuth)) {
+      return authIdentity.get(rejectedAuth) === tokenIdentity(credential);
+    }
+    const header = typeof rejectedAuth === 'string' ? rejectedAuth : rejectedAuth?.headers?.authorization;
+    return header === 'Bearer ' + credential.accessToken || header === credential.accessToken;
+  };
+  const writeStatus = (key, state, login = 'oauth') => {
     ensureDir(statusDir, root);
-    writeJson(path.join(statusDir, key + '.json'), { state, updatedAt: now() });
+    writeJson(path.join(statusDir, key + '.json'), { state, login, updatedAt: now() });
   };
   /** Informational status for the token-serving paths: a store that cannot be written must not turn into a 502. */
-  const writeStatusBestEffort = (key, state) => {
-    try { writeStatus(key, state); }
+  const writeStatusBestEffort = (key, state, login = 'oauth') => {
+    try { writeStatus(key, state, login); }
     catch (error) { log('[relay] mcp-oauth status write failed for ' + key + ': ' + (error?.code || 'internal_error')); }
   };
   const allowed = (service, project) => {
     const config = getServices().get(service);
     return config && typeof project === 'string' && config.projects.includes(project) ? config : null;
   };
+  const credentialMatches = (key, credential, config) => {
+    if (!credential || credential.url !== config.url || typeof credential.accessToken !== 'string' || !credential.accessToken) return false;
+    if (config.login === 'token') return credential.login === 'token' && STATIC_TOKEN.test(credential.accessToken) && rejected.get(key) !== tokenIdentity(credential);
+    return credential.login !== 'token' && Boolean(credential.asMeta && credential.client);
+  };
 
-  async function startLogin(dir, request_) {
+  async function startLogin(id, dir, request_) {
     const config = allowed(request_.service, request_.project);
     if (!config) throw new McpOAuthError('project_not_allowed');
-    const asMeta = await discover(config, io);
-    const client = await register(asMeta, config, { ...io, readSecret });
-    const auth = authorizationRequest({ config, asMeta, client });
     const expiresAt = now() + ATTEMPT_TTL_MS;
+    if (config.login === 'token') {
+      writeJson(path.join(dir, 'attempt-secret.json'), {
+        service: request_.service, project: request_.project, login: 'token', expiresAt,
+      }, { secret: true });
+      writeJson(path.join(dir, 'status.json'), { state: 'awaitingCallback', expiresAt, callback: 'paste' });
+      return;
+    }
+    const board = ATTEMPT_ID.test(id) && usesBoardCallback(config, request_.returnOrigin);
+    const redirectUri = board ? `${request_.returnOrigin}/mcp-oauth/callback/${id}` : config.redirectUri;
+    const callback = board ? 'board' : 'paste';
+    const asMeta = await discover(config, io);
+    const client = await register(asMeta, config, { ...io, readSecret, redirectUri });
+    const liveStart = allowed(request_.service, request_.project);
+    if (!liveStart || liveStart.login !== 'oauth' || liveStart.url !== config.url) throw new McpOAuthError('callback_mismatch');
+    const auth = authorizationRequest({ config, asMeta, client, redirectUri });
     const { authorizationUrl, state, verifier } = auth;
-    writeJson(path.join(dir, 'attempt-secret.json'), { service: request_.service, project: request_.project, state, verifier, client, asMeta, expiresAt }, { secret: true });
-    writeJson(path.join(dir, 'status.json'), { state: 'awaitingCallback', authorizationUrl, expiresAt });
+    writeJson(path.join(dir, 'attempt-secret.json'), {
+      service: request_.service, project: request_.project, login: 'oauth', state, verifier, client, asMeta, redirectUri, expiresAt,
+    }, { secret: true });
+    writeJson(path.join(dir, 'status.json'), { state: 'awaitingCallback', authorizationUrl, expiresAt, callback });
   }
 
   async function finishLogin(dir, secret, callbackValue) {
     const config = allowed(secret.service, secret.project);
     if (!config) throw new McpOAuthError('project_not_allowed');
-    const code = validateCallback(callbackValue, config.redirectUri, secret.state);
-    const tokens = await exchangeCode({ config, asMeta: secret.asMeta, client: secret.client, code, verifier: secret.verifier }, io);
+    const attemptLogin = secret.login === 'token' ? 'token' : 'oauth';
+    if (attemptLogin !== config.login) throw new McpOAuthError(config.login === 'token' ? 'invalid_token' : 'callback_mismatch');
     const key = keyOf(secret.service, secret.project);
+    if (config.login === 'token') {
+      if (typeof callbackValue !== 'string' || !STATIC_TOKEN.test(callbackValue)) throw new McpOAuthError('invalid_token');
+      ensureDir(credentialsDir, root);
+      writeJson(credentialFile(key), { service: secret.service, project: secret.project, url: config.url, login: 'token',
+        credentialId: crypto.randomUUID(), accessToken: callbackValue, updatedAt: now() }, { secret: true });
+      unsaved.delete(key);
+      failures.delete(key);
+      rejected.delete(key);
+      writeStatus(key, 'connected', 'token');
+      fs.rmSync(path.join(dir, 'attempt-secret.json'), { force: true });
+      return;
+    }
+    const redirectUri = typeof secret.redirectUri === 'string' && secret.redirectUri ? secret.redirectUri : config.redirectUri;
+    const code = validateCallback(callbackValue, redirectUri, secret.state);
+    const tokens = await exchangeCode({ config, asMeta: secret.asMeta, client: secret.client, code, verifier: secret.verifier, redirectUri }, io);
+    const liveFinish = allowed(secret.service, secret.project);
+    if (!liveFinish || liveFinish.login !== 'oauth' || liveFinish.url !== config.url) throw new McpOAuthError('callback_mismatch');
     ensureDir(credentialsDir, root);
     writeJson(credentialFile(key), { service: secret.service, project: secret.project, url: config.url, asMeta: secret.asMeta,
       client: secret.client, ...tokens, updatedAt: now() }, { secret: true });
+    unsaved.delete(key);
     failures.delete(key);
-    writeStatus(key, 'connected');
+    rejected.delete(key);
+    writeStatus(key, 'connected', 'oauth');
     fs.rmSync(path.join(dir, 'attempt-secret.json'), { force: true });
   }
 
@@ -403,7 +478,7 @@ export function createMcpOAuthProcessor({ accountsDir, getServices, request: raw
     if (!config) throw new McpOAuthError('project_not_allowed');
     const key = keyOf(service, project);
     const credential = currentCredential(key);
-    if (credential?.url === config.url && credential.asMeta && credential.client) {
+    if (config.login !== 'token' && credential?.login !== 'token' && credential?.url === config.url && credential.asMeta && credential.client) {
       const args = { config, asMeta: credential.asMeta, client: credential.client };
       if (credential.refreshToken) await revoke({ ...args, token: credential.refreshToken }, io);
       await revoke({ ...args, token: credential.accessToken, hint: 'access_token' }, io);
@@ -411,7 +486,8 @@ export function createMcpOAuthProcessor({ accountsDir, getServices, request: raw
     fs.rmSync(credentialFile(key), { force: true });
     unsaved.delete(key);
     failures.delete(key);
-    writeStatus(key, 'loginRequired');
+    rejected.delete(key);
+    writeStatus(key, 'loginRequired', config.login);
   }
 
   const fail = (dir, error) => {
@@ -437,7 +513,7 @@ export function createMcpOAuthProcessor({ accountsDir, getServices, request: raw
     }
     if (!status) {
       if (!request_) return;
-      try { await startLogin(dir, request_); } catch (error) { fail(dir, error); }
+      try { await startLogin(id, dir, request_); } catch (error) { fail(dir, error); }
       return;
     }
     const callbackFile = path.join(dir, 'callback.json');
@@ -446,7 +522,7 @@ export function createMcpOAuthProcessor({ accountsDir, getServices, request: raw
     const secret = readJson(path.join(dir, 'attempt-secret.json'));
     fs.rmSync(callbackFile, { force: true });
     try {
-      if (!callback || !secret) throw new McpOAuthError('callback_mismatch');
+      if (!callback || !secret) throw new McpOAuthError(secret?.login === 'token' ? 'invalid_token' : 'callback_mismatch');
       await finishLogin(dir, secret, callback.value);
       writeJson(path.join(dir, 'status.json'), { state: 'connected', expiresAt: now() + ATTEMPT_TTL_MS });
     } catch (error) {
@@ -468,7 +544,11 @@ export function createMcpOAuthProcessor({ accountsDir, getServices, request: raw
     }
   }
 
-  const bearer = credential => ({ headers: { authorization: 'Bearer ' + credential.accessToken } });
+  const bearer = credential => {
+    const auth = { headers: { authorization: 'Bearer ' + credential.accessToken } };
+    if (credential.login === 'token') authIdentity.set(auth, tokenIdentity(credential));
+    return auth;
+  };
 
   function persist(key, credential) {
     try {
@@ -491,15 +571,22 @@ export function createMcpOAuthProcessor({ accountsDir, getServices, request: raw
     return held.credential;
   }
 
-  async function performRefresh(key, config, credential) {
+  async function performRefresh(key, service, project, config, credential) {
     const signature = credential.refreshToken;
     const failure = failures.get(key);
     const valid = credential.expiresAt > now();
     if (failure?.signature === signature && failure.nextAttempt > now()) return valid ? bearer(credential) : null;
     try {
       const tokens = await refresh({ config, asMeta: credential.asMeta, client: credential.client, refreshToken: credential.refreshToken }, io);
+      const live = allowed(service, project);
       const latest = currentCredential(key);
-      if (!latest || latest.refreshToken !== credential.refreshToken) return latest ? bearer(latest) : null;
+      if (!live || live.login !== 'oauth' || live.url !== config.url) {
+        if (live && !credentialMatches(key, latest, live)) writeStatusBestEffort(key, 'loginRequired', live.login);
+        return null;
+      }
+      if (!latest || latest.refreshToken !== credential.refreshToken) {
+        return credentialMatches(key, latest, live) ? bearer(latest) : null;
+      }
       const next = { ...credential, ...tokens, updatedAt: now() };
       // The old refresh token is consumed upstream: a failed write must not discard the rotated tokens.
       if (!persist(key, next)) unsaved.set(key, { base: unsaved.get(key)?.base ?? credential.refreshToken, credential: next });
@@ -507,8 +594,15 @@ export function createMcpOAuthProcessor({ accountsDir, getServices, request: raw
       writeStatusBestEffort(key, 'connected');
       return bearer(next);
     } catch (error) {
+      const live = allowed(service, project);
       const latest = currentCredential(key);
-      if (latest && latest.refreshToken !== credential.refreshToken) return bearer(latest);
+      if (!live || live.login !== 'oauth' || live.url !== config.url) {
+        if (live && !credentialMatches(key, latest, live)) writeStatusBestEffort(key, 'loginRequired', live.login);
+        return null;
+      }
+      if (latest && latest.refreshToken !== credential.refreshToken) {
+        return credentialMatches(key, latest, live) ? bearer(latest) : null;
+      }
       const attempts = failure?.signature === signature ? failure.attempts + 1 : 1;
       failures.set(key, { signature, attempts, nextAttempt: now() + Math.min(300_000, 5000 * 2 ** Math.min(attempts - 1, 6)) });
       log('[relay] mcp-oauth refresh failed for ' + key + ': ' + (error?.code || 'internal_error'));
@@ -518,26 +612,43 @@ export function createMcpOAuthProcessor({ accountsDir, getServices, request: raw
   }
 
   /** Bearer headers for (service, project), or null when login is required / unavailable. */
-  async function getMcpAuth(service, project, { force = false } = {}) {
+  async function getMcpAuth(service, project, { force = false, rejected: rejectedAuth, expectedUrl } = {}) {
     const config = allowed(service, project);
-    if (!config) return null;
+    if (!config || (expectedUrl !== undefined && config.url !== expectedUrl)) return null;
     const key = keyOf(service, project);
     const credential = currentCredential(key);
-    if (!credential || credential.url !== config.url || !credential.accessToken || !credential.asMeta || !credential.client) {
-      writeStatusBestEffort(key, 'loginRequired');
+    if (!credentialMatches(key, credential, config)) {
+      writeStatusBestEffort(key, 'loginRequired', config.login);
       return null;
+    }
+    if (config.login === 'token') {
+      if (force) {
+        if (matchesRejected(credential, rejectedAuth)) {
+          rejected.set(key, tokenIdentity(credential));
+          try { fs.rmSync(credentialFile(key), { force: true }); }
+          catch (error) { log('[relay] mcp-oauth credential delete failed for ' + key + ': ' + (error?.code || 'internal_error')); }
+          writeStatusBestEffort(key, 'loginRequired', 'token');
+        }
+        return null;
+      }
+      return bearer(credential);
     }
     if (!force && credential.expiresAt - now() > REFRESH_BEFORE_MS) return bearer(credential);
     if (!credential.refreshToken) {
       if (credential.expiresAt > now()) return bearer(credential);
-      writeStatusBestEffort(key, 'loginRequired');
+      writeStatusBestEffort(key, 'loginRequired', 'oauth');
       return null;
     }
-    if (!locks.has(key)) locks.set(key, performRefresh(key, config, credential).finally(() => locks.delete(key)));
-    return locks.get(key);
+    if (!locks.has(key)) locks.set(key, performRefresh(key, service, project, config, credential).finally(() => locks.delete(key)));
+    const refreshed = await locks.get(key);
+    const live = allowed(service, project);
+    if (!live || live.login !== 'oauth' || (expectedUrl !== undefined && live.url !== expectedUrl)) {
+      if (live && live.login !== 'oauth' && !credentialMatches(key, currentCredential(key), live)) writeStatusBestEffort(key, 'loginRequired', live.login);
+      return null;
+    }
+    return refreshed;
   }
 
-  const ATTEMPT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
   const SANDBOX_STATES = ['starting', 'awaitingCallback', 'failed', 'connected'];
   const IN_FLIGHT = ['starting', 'awaitingCallback'];
   const ERROR_CODE = /^[a-z_]{1,64}$/;
@@ -567,8 +678,15 @@ export function createMcpOAuthProcessor({ accountsDir, getServices, request: raw
 
   /** Project status for (service, project): connected | loginRequired | refreshFailed. */
   function projectState(service, project) {
-    const state = readJson(path.join(statusDir, keyOf(service, project) + '.json'))?.state;
-    return ['connected', 'loginRequired', 'refreshFailed'].includes(state) ? state : 'loginRequired';
+    const config = allowed(service, project);
+    const key = keyOf(service, project);
+    const status = readJson(path.join(statusDir, key + '.json'));
+    const state = status?.state;
+    if (!['connected', 'loginRequired', 'refreshFailed'].includes(state)) return 'loginRequired';
+    const statusLogin = status?.login === 'token' ? 'token' : 'oauth';
+    if (config && statusLogin !== config.login) return 'loginRequired';
+    if (config && state === 'connected' && !credentialMatches(key, currentCredential(key), config)) return 'loginRequired';
+    return state;
   }
 
   /** The project's own attempts for a service, reduced to public fields. */
@@ -583,7 +701,9 @@ export function createMcpOAuthProcessor({ accountsDir, getServices, request: raw
 
   /** Starts a login attempt for an allowed (service, project); throws McpOAuthError on limits. */
   function createAttempt(service, project) {
-    if (!allowed(service, project)) throw new McpOAuthError('project_not_allowed');
+    const config = allowed(service, project);
+    if (!config) throw new McpOAuthError('project_not_allowed');
+    if (config.login === 'token') throw new McpOAuthError('token_login_admin_only');
     const inFlight = liveAttempts().filter(a => IN_FLIGHT.includes(a.state));
     if (inFlight.filter(a => a.req.service === service && a.req.project === project).length >= MAX_PROJECT_IN_FLIGHT) {
       throw new McpOAuthError('login_in_progress');
@@ -605,6 +725,7 @@ export function createMcpOAuthProcessor({ accountsDir, getServices, request: raw
 
   /** Hands a callback value to an awaitingCallback attempt of the same (service, project); false otherwise. */
   function submitCallback(id, service, project, value) {
+    if (allowed(service, project)?.login === 'token') throw new McpOAuthError('token_login_admin_only');
     if (typeof id !== 'string' || !ATTEMPT_ID.test(id)) return false;
     const attempt = liveAttempts().find(a => a.id === id);
     if (!attempt || attempt.req.service !== service || attempt.req.project !== project || attempt.state !== 'awaitingCallback') return false;

@@ -7,6 +7,7 @@
 # Usage:
 #   fs-tool.sh ripgrep   <search_dir> <query>
 #   fs-tool.sh read-file <path>
+#   fs-tool.sh cwd
 #
 # `read-file` writes the file's bytes base64-encoded (single line) to stdout,
 # or the literal string `__NOT_FOUND__` if the path does not exist or is not a regular file.
@@ -42,6 +43,11 @@ case "$sub" in
     else
       printf '__NOT_FOUND__'
     fi
+    ;;
+  cwd)
+    # The service's own working directory (sandbox_exec only runs trusted
+    # scripts, so a bare `pwd` is not available to the caller).
+    pwd
     ;;
   *)
     echo "fs-tool: unknown subcommand: $sub" >&2

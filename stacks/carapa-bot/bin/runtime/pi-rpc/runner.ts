@@ -30,6 +30,7 @@ import {
 import { startResourceGuard } from '../resource-guard';
 import { isProviderFailureText } from '../acp/runner';
 import { createRunV1Writer } from '../run-v1';
+import { relayMcpServers, type HttpMcpServer } from '../carapa-mail';
 import { PiRunV1Adapter } from './v1';
 
 type Json = Record<string, any>;
@@ -38,7 +39,16 @@ type PendingControl = { responsePath: string };
 
 const MAX_FAILURE_TEXT = 4_000;
 
+// Stop reasons of a reply cut off at the model's output limit. Pi ends its run on one when the
+// reply carries no tool call, so the work it was leading up to never happens.
+const OUTPUT_LIMIT_STOPS = new Set(['length', 'max_tokens', 'max_output_tokens']);
+const OUTPUT_LIMIT_FAILURE =
+  "Pi's last model reply reached its output limit before it finished (stop reason \"length\"), so the run ended without completing its work.";
+
 const safeKey = (value: string): string => value.replace(/[^A-Za-z0-9_.-]/g, '_');
+
+// A warm daemon keeps the servers it started with, so a changed set restarts it.
+const mcpIdentity = (servers: HttpMcpServer[]): string => JSON.stringify(servers);
 
 function trim(path: string): string {
   try { return readFileSync(path, 'utf8').trim(); } catch { return ''; }
@@ -76,14 +86,38 @@ function prepareGeneration(sessionDir: string, runDir: string): void {
   writeRunFile(runDir, 'session_instance', current);
 }
 
-function piCommand(
+/**
+ * Writes the run's relay MCP servers to a config file in the session dir and
+ * returns its path, or undefined for an empty list. `--mcp-config` replaces
+ * only pi-mcp-adapter's own global file (`mcp-adapter.json`), so that file's
+ * content is carried over. The file is global-scope: it needs no approval in
+ * RPC mode and nothing lands in the working directory or the shared agent home.
+ */
+export function writePiMcpConfig(sessionDir: string, env: Record<string, string>, servers: HttpMcpServer[]): string | undefined {
+  if (!servers.length) return undefined;
+  let base: Json = {};
+  try {
+    const parsed = JSON.parse(readFileSync(join(env.PI_CODING_AGENT_DIR || join(env.HOME || '/home/ubuntu', '.pi', 'agent'), 'mcp-adapter.json'), 'utf8'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) base = parsed;
+  } catch { /* no global override to carry over */ }
+  const path = join(sessionDir, 'mcp-servers.json');
+  atomicWrite(path, JSON.stringify({
+    ...base,
+    mcpServers: { ...base.mcpServers, ...Object.fromEntries(servers.map(({ name, url }) => [name, { url }])) },
+  }));
+  return path;
+}
+
+export function piCommand(
   context: RunContext,
   sessionId: string,
+  mcpConfig?: string,
 ): string[] {
   // RPC never serves pi-mcp-adapter's "Allow project MCP server?" prompt, so
   // project .mcp.json servers in trusted projects load as they do for Claude
   // and Codex runs; untrusted projects stay blocked.
   const command = ['pi', '--mode', 'rpc', '--mcp-project-servers', 'allow'];
+  if (mcpConfig) command.push('--mcp-config', mcpConfig);
   command.push('--session-dir', join(dirname(dirname(context.runDir)), 'pi-sessions'));
   if (sessionId) command.push('--session', sessionId);
   if (context.args.model.includes('/')) {
@@ -100,7 +134,7 @@ function piCommand(
 }
 
 async function startDaemon(
-  context: RunContext, sessionDir: string, sessionId: string,
+  context: RunContext, sessionDir: string, sessionId: string, mcpServers: HttpMcpServer[],
 ): Promise<{ pid: number; fifo: string; output: string; offset: number }> {
   const fifo = join(sessionDir, 'pi-input');
   const output = join(sessionDir, 'pi-rpc.out');
@@ -114,12 +148,13 @@ async function startDaemon(
   writeFileSync(stderrPath, '', { mode: 0o600 });
   const launched = await startProtocolDaemon({
     sessionDir, idleMs: context.args.persistent === '1' ? Math.max(1, Number(context.env.CARAPA_PERSIST_IDLE_MIN || 30)) * 60_000 : 0,
-    command: piCommand(context, sessionId), cwd: context.cwd,
+    command: piCommand(context, sessionId, writePiMcpConfig(sessionDir, context.env, mcpServers)), cwd: context.cwd,
     env: { ...context.env, PI_CODEX_WEBSOCKET: context.env.PI_CODEX_WEBSOCKET || '1' },
     input: fifo, output, stderr: stderrPath,
   });
   writeFileSync(join(sessionDir, 'daemon.pid'), String(launched.pid));
   writeFileSync(join(sessionDir, 'supervisor.pid'), String(launched.pid));
+  atomicWrite(join(sessionDir, 'mcp_servers'), mcpIdentity(mcpServers));
   return { ...launched, fifo, output };
 }
 
@@ -233,7 +268,9 @@ export async function runPiRpcHarness(context: RunContext): Promise<number> {
     const rememberedSession = context.args.sessionId || trim(join(sessionDir, 'session_id'));
     daemonPid = persistent ? readPid(join(sessionDir, 'daemon.pid')) : null;
     let fifo = join(sessionDir, 'pi-input');
-    const newDaemon = Boolean(context.args.sessionId && context.args.sessionId !== trim(join(sessionDir, 'session_id'))) || daemonPid === null || !isAlive(daemonPid) || daemonIdentity(fifo)?.pid !== daemonPid;
+    const mcpServers = await relayMcpServers();
+    const newDaemon = Boolean(context.args.sessionId && context.args.sessionId !== trim(join(sessionDir, 'session_id'))) || daemonPid === null || !isAlive(daemonPid) || daemonIdentity(fifo)?.pid !== daemonPid
+      || (trim(join(sessionDir, 'mcp_servers')) || '[]') !== mcpIdentity(mcpServers);
     // A recorded PID without a matching live owner.json is stale and may belong to an unrelated process.
     if (newDaemon && daemonPid !== null && daemonIdentity(fifo)?.pid === daemonPid) await terminateProcessTree(daemonPid);
     let daemonOutput = join(sessionDir, 'pi-rpc.out');
@@ -244,6 +281,7 @@ export async function runPiRpcHarness(context: RunContext): Promise<number> {
         context,
         sessionDir,
         rememberedSession,
+        mcpServers,
       );
       daemonPid = launched.pid;
       fifo = launched.fifo;
@@ -423,6 +461,13 @@ export async function runPiRpcHarness(context: RunContext): Promise<number> {
     if (!completed) throw new Error('Pi RPC turn timed out');
     if (failed && !interrupted) {
       v1.finish('failed', 'provider_error', failed);
+      return 1;
+    }
+    // Only the final reply counts: Pi recovers from a cut-off reply mid-run (it compacts and
+    // continues), and a later reply replaces the stop reason. A task run that ended this way
+    // after 50 minutes of reading, with no edit made, went on to testing (2026-12-05).
+    if (!interrupted && v1.runStatus !== 'interrupted' && OUTPUT_LIMIT_STOPS.has(v1.stopReason)) {
+      v1.finish('failed', v1.stopReason, OUTPUT_LIMIT_FAILURE);
       return 1;
     }
     if (interrupted || v1.runStatus === 'interrupted') {

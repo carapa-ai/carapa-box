@@ -34,7 +34,7 @@ function ownedSession(runDir: string): string | undefined {
 async function interrupt(runDir: string): Promise<void> {
   if (existsSync(join(runDir, 'metrics_complete'))) return;
   atomicWrite(join(runDir, 'turn_interrupt'), 'requested');
-  if (!existsSync(join(runDir, 'agent-control.json')) && !existsSync(join(runDir, 'codex-control.json'))) {
+  if (!existsSync(join(runDir, 'agent-control.json'))) {
     // One-shot CLI adapters have no in-session interrupt protocol. Kill only
     // their run; native provider history is retained for an explicit resume.
     const result = await stopRun(runDir);

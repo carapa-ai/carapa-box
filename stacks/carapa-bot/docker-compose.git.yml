@@ -6,7 +6,7 @@ include:
 
 services:
   agent:
-    image: ${CARAPA_BOT_IMAGE:-carapa-bot:0.1.0}
+    image: ${CARAPA_BOT_IMAGE:-carapa-bot:0.2.0}
     pull_policy: never
     networks:
       agent_egress:

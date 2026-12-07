@@ -191,7 +191,7 @@ export interface EgressRefreshDeps {
     /** Definition hash the compose file yields for a service under the given env; null when it can't be computed. */
     definitionHash: (service: string, env: Record<string, string>) => Promise<string | null>;
     warn: (message: string) => void;
-    /** Max idle wait per service in ms (EGRESS_IDLE_WAIT_MS). Default 30 min. */
+    /** Max idle wait per service in ms (EGRESS_IDLE_WAIT_MS). Default 30 min; api-relay waits at most 2 min. */
     idleWaitMs?: number;
     sleep?: (ms: number) => Promise<void>;
     now?: () => number;
@@ -215,6 +215,16 @@ export function parseEgressStatus(body: string): EgressStatus | null {
     }
 }
 
+/** api-relay's stop drain is capped at 60 s (RELAY_STOP_DRAIN_TIMEOUT_MS); compose's stop_grace_period is this plus 15 s. */
+export const RELAY_STOP_TIMEOUT_S = 75;
+/** A busy relay is recreated after at most this long: the sandboxes lose it while it is stopped. */
+const RELAY_IDLE_WAIT_MAX_MS = 120_000;
+
+/** `docker compose` arguments that force-recreate one service; api-relay gets `--timeout` so a container created with an older, longer grace also stops within it. */
+export function egressRecreateArgs(service: string): string[] {
+    return ["up", "-d", "--force-recreate", "--no-deps", ...(service === "api-relay" ? ["--timeout", String(RELAY_STOP_TIMEOUT_S)] : []), service];
+}
+
 const EGRESS_IDLE_POLL_MS = 5_000;
 const EGRESS_IDLE_LOG_MS = 60_000;
 const EGRESS_IDLE_WAIT_DEFAULT_MS = 1_800_000;
@@ -228,7 +238,8 @@ export function egressIdleWaitMs(env: Record<string, string | undefined> = proce
 async function waitForIdle(service: string, deps: EgressRefreshDeps): Promise<void> {
     const now = deps.now ?? Date.now;
     const sleep = deps.sleep ?? defaultSleep;
-    const limit = deps.idleWaitMs ?? EGRESS_IDLE_WAIT_DEFAULT_MS;
+    const configured = deps.idleWaitMs ?? EGRESS_IDLE_WAIT_DEFAULT_MS;
+    const limit = service === "api-relay" ? Math.min(configured, RELAY_IDLE_WAIT_MAX_MS) : configured;
     const start = now();
     let lastLog = -Infinity;
     for (;;) {
@@ -250,16 +261,22 @@ async function waitForIdle(service: string, deps: EgressRefreshDeps): Promise<vo
 const RELAY_RELOAD_POLL_MS = 1_000;
 const RELAY_RELOAD_WAIT_MS = 60_000;
 
-/** Reload api-relay in place when the code it serves differs from the code on disk; true once it serves the new code. */
-async function reloadRelay(deps: EgressRefreshDeps): Promise<boolean> {
+/**
+ * Reload api-relay in place when the code it serves differs from the code on disk.
+ * "reloaded" once it serves the new code; "recreate" when it answers but predates in-place reload
+ * (no code hash, so a SIGHUP would kill it); "none" otherwise.
+ */
+async function reloadRelay(deps: EgressRefreshDeps): Promise<"reloaded" | "recreate" | "none"> {
     const now = deps.now ?? Date.now;
     const sleep = deps.sleep ?? defaultSleep;
     const hash = deps.hashes["api-relay"];
-    const loaded = (await deps.status("api-relay"))?.codeHash;
-    if (loaded === hash) return false;
+    const status = await deps.status("api-relay");
+    const loaded = status?.codeHash;
+    if (loaded === hash) return "none";
     if (!loaded) {
-        deps.log("[EGRESS] api-relay reports no code hash (unreachable, or it predates in-place reload); not reloading");
-        return false;
+        if (status) return "recreate";
+        deps.log("[EGRESS] api-relay status unreadable (unreachable); not reloading");
+        return "none";
     }
     await deps.reload("api-relay");
     const start = now();
@@ -267,11 +284,11 @@ async function reloadRelay(deps: EgressRefreshDeps): Promise<boolean> {
         await sleep(RELAY_RELOAD_POLL_MS);
         if ((await deps.status("api-relay"))?.codeHash === hash) {
             deps.log("[EGRESS] reloaded api-relay in place (code hash changed)");
-            return true;
+            return "reloaded";
         }
     }
     deps.log(`[EGRESS] api-relay did not load the new code within ${RELAY_RELOAD_WAIT_MS / 1000}s; the previous code keeps serving (see its log)`);
-    return false;
+    return "none";
 }
 
 /**
@@ -309,8 +326,10 @@ async function changedDefinitions(deps: EgressRefreshDeps): Promise<Set<string>>
 export async function refreshEgressServices(deps: EgressRefreshDeps): Promise<string[]> {
     if (!deps.enabled) return [];
     const redefined = await changedDefinitions(deps);
-    const refreshed = "api-relay" in deps.recorded && !redefined.has("api-relay") && await reloadRelay(deps) ? ["api-relay"] : [];
+    const relay = "api-relay" in deps.recorded && !redefined.has("api-relay") ? await reloadRelay(deps) : "none";
+    const refreshed = relay === "reloaded" ? ["api-relay"] : [];
     const changed = EGRESS_DEFINITION_SERVICES.filter(service => service in deps.recorded && (redefined.has(service) ||
+        (service === "api-relay" && relay === "recreate") ||
         (service in EGRESS_SERVICE_FILES && deps.recorded[service] !== deps.hashes[service])));
     if (changed.length === 0) return refreshed;
     const env = egressHashEnv(deps.hashes);
@@ -320,7 +339,7 @@ export async function refreshEgressServices(deps: EgressRefreshDeps): Promise<st
             await waitForIdle(service, deps);
             await deps.recreate(service, env);
             recreated.push(service);
-            deps.log(`[EGRESS] recreated ${service} (${redefined.has(service) ? "compose definition changed" : "code hash changed"})`);
+            deps.log(`[EGRESS] recreated ${service} (${redefined.has(service) ? "compose definition changed" : service === "api-relay" ? "it reports no code hash, so it cannot reload in place" : "code hash changed"})`);
         }
     } finally {
         // Reattach even when a later recreate failed: earlier ones are already off the agent networks.

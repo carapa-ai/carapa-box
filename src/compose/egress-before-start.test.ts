@@ -87,6 +87,9 @@ describe("egress-proxy secret placeholders follow the .env next to the Compose f
         fs.mkdirSync(bin);
         fs.writeFileSync(path.join(bin, "docker"), "#!/bin/sh\nexit 0\n");
         fs.chmodSync(path.join(bin, "docker"), 0o755);
+        // A host trivy would scan real images for minutes; the scan is report-only and not under test.
+        fs.writeFileSync(path.join(bin, "trivy"), "#!/bin/sh\nexit 0\n");
+        fs.chmodSync(path.join(bin, "trivy"), 0o755);
         return spawnSync("sh", [script], {
             env: { PATH: `${bin}:${process.env.PATH}`, HOME: path.join(dir, "home"), ...extraEnv },
             encoding: "utf8",

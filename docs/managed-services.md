@@ -8,20 +8,17 @@ Managed services are defined in `config/managed-services.yaml`.
 
 Example configuration:
 
-```json
-{
-  "carapa-board": {
-    "composeDir": "$CARAPA_BOARD_STACK_DIR",
-    "buildDir": "$CARAPA_BOARD_DIR",
-    "helperReadOnlyPaths": ["/home/youruser/.carapa/secrets/board"],
-    "healthUrl": "http://localhost:3000/health",
-    "service": "carapa-board"
-  },
-  "carapa-brain": {
-    "buildDir": "$CARAPA_BRAIN_DIR",
-    "service": "agent"
-  }
-}
+```yaml
+carapa-board:
+  composeDir: $CARAPA_BOARD_STACK_DIR
+  buildDir: $CARAPA_BOARD_DIR
+  helperReadOnlyPaths:
+    - /home/youruser/.carapa/secrets/board
+  healthUrl: https://host.docker.internal:3000/health
+  service: carapa-board
+carapa-brain:
+  buildDir: $CARAPA_BRAIN_DIR
+  service: carapa-brain
 ```
 
 ### Variable expansion
@@ -44,8 +41,18 @@ empty string.
   file-backed Compose secrets or configs so Compose can validate them before it
   asks the host Docker daemon to bind-mount them.
 - `service`: The Docker image name to build.
-- `healthUrl`: (Optional) A URL for external health monitoring.
+- `healthUrl`: (Optional) A URL for external health monitoring only. CarapaBox
+  expands `$VAR` in it but never requests it, so it has no effect on builds or
+  restarts.
 - `dockerfile`: (Optional) Dockerfile path relative to the build context (default: `Dockerfile`).
+- `buildCgroupParent`: (Optional) A slice name such as `carapa-build.slice`,
+  passed to `docker build --cgroup-parent`. The Docker Engine builder creates the
+  build's RUN-step cgroups under `/sys/fs/cgroup/<name>/buildkit/`, so a memory
+  limit the host sets on `/sys/fs/cgroup/<name>` caps the whole build: an
+  oversized build then fails on its own instead of exhausting host memory. The
+  name is a plain cgroup directory, not a systemd slice unit (systemd would place
+  a `carapa-build.slice` unit under `carapa.slice/`, where the limit would not
+  apply). Without a limit on that directory the option only groups the steps.
 - `build`: (Optional) `docker` (default) or `host-request`. See
   [Host builds](#host-builds).
 

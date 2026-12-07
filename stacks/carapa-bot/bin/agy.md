@@ -62,7 +62,8 @@ has Low, Medium, High and XHigh; Argon and 3.8 Flash have Low, Medium and High.
 ## Where this is configured
 
 - **Harness version:** `install-antigravity-acp.sh` and `antigravity_release` in `harness/install.py` (CarapaBox; latest release unless you name one),
-  installed with `python3 harness.py install antigravity-acp`. Releases:
+  installed with `python3 harness.py install antigravity-acp` from `stacks/carapa-bot`
+  (a personal stack repo may wrap it, e.g. `update-harnesses.sh --target carapa-bot --install antigravity-acp`). Releases:
   https://github.com/google-antigravity/antigravity-cli/releases
 - **How Board starts it:** `bin/runtime/harnesses/antigravity-acp.ts` runs
   `antigravity acp --gemini-dir <profile> --disable-telemetry --dangerously-skip-permissions` and

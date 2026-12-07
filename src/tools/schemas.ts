@@ -28,4 +28,8 @@ export const SandboxLogsSchema = {
     instance: z.string().optional().describe("Instance ID if running multiple copies"),
 } as const;
 
-export type ServiceInfo = { service: string; hostname: string; status: string; ports: string[]; ip: string };
+export type ServiceInfo = {
+    service: string; hostname: string; status: string; ports: string[]; ip: string;
+    /** Last death Box saw for this service; omitted when unknown. */
+    lastExit?: { at: string; exitCode: number; oomKilled: boolean };
+};

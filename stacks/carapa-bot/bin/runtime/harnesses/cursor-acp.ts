@@ -2,7 +2,7 @@ import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync, symlinkSync
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { HarnessAdapter, RunContext } from '../contracts';
-import { planAcpHarness, type AcpHarnessContract } from '../acp/contracts';
+import { planAcpHarness, type AcpHarnessContract, type AcpQuestionRequest } from '../acp/contracts';
 import { runAcpHarness } from '../acp/runner';
 import { atomicWrite } from '../files';
 import { hostEnvValue } from '../roots';
@@ -52,6 +52,48 @@ export function useCursorRelay(env: Record<string, string | undefined>, configHo
   env.CURSOR_API_ENDPOINT = cursorRelayUrl(env as NodeJS.ProcessEnv);
 }
 
+const record = (value: unknown): Record<string, unknown> =>
+  value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+const filled = (value: unknown): value is string => typeof value === 'string' && value.length > 0;
+
+/** `cursor/ask_question` as the CLI sends it: `{questions: [{id, prompt, options: [{id, label}], allowMultiple}]}`.
+ * It takes option ids only, so the form offers no free text. */
+export function cursorQuestion(message: Record<string, unknown>): AcpQuestionRequest | null {
+  if (message.method !== 'cursor/ask_question' || message.id == null) return null;
+  const asked = record(message.params).questions;
+  const shown: Array<{ id: string; question: string; multiSelect: boolean; choices: Array<{ id: string; label: string }> }> = [];
+  for (const value of Array.isArray(asked) ? asked : []) {
+    const { id, prompt, options, allowMultiple } = record(value);
+    const choices = Array.isArray(options) ? options.map(record) : [];
+    // A request that cannot be shown is left to the runner, which skips it.
+    if (!filled(id) || !filled(prompt) || !choices.length || !choices.every(choice => filled(choice.id) && filled(choice.label))) return null;
+    shown.push({ id, question: prompt, multiSelect: allowMultiple === true, choices: choices as Array<{ id: string; label: string }> });
+  }
+  if (!shown.length) return null;
+  const reply = (outcome: Record<string, unknown>) => ({ jsonrpc: '2.0', id: message.id, result: { outcome } });
+  return {
+    id: `cursor-question-${message.id}`,
+    questions: shown.map(({ id, question, multiSelect, choices }) => ({ id, question, multiSelect, options: choices.map(choice => choice.label) })),
+    answer: selected => reply({
+      outcome: 'answered',
+      answers: shown.map(({ id, question, multiSelect, choices }) => {
+        const labels = selected[id] ?? [];
+        if (!labels.length) throw new Error(`no answer for "${question}"`);
+        if (labels.length > 1 && !multiSelect) throw new Error(`"${question}" takes one answer`);
+        return {
+          questionId: id,
+          selectedOptionIds: labels.map(label => {
+            const choice = choices.find(candidate => candidate.label === label);
+            if (!choice) throw new Error(`"${label}" is not an option of "${question}"`);
+            return choice.id;
+          }),
+        };
+      }),
+    }),
+    cancel: () => reply({ outcome: 'cancelled' }),
+  };
+}
+
 export const cursorAcpContract: AcpHarnessContract = {
   id: 'cursor-acp',
   restore: 'load',
@@ -73,6 +115,7 @@ export const cursorAcpContract: AcpHarnessContract = {
   },
   // The model is a launch flag only; a warm process keeps the old one.
   launchIdentity: (context) => JSON.stringify([context.args.model]),
+  question: cursorQuestion,
   afterInitialize() {
     return [{ method: 'authenticate', params: { methodId: 'cursor_login' }, optional: true }];
   },

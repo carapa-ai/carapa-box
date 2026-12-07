@@ -10,3 +10,6 @@ allowed_keys:
   - EXTRA_MOUNT_2
   - EXTRA_MOUNT_1_NAME
   - EXTRA_MOUNT_2_NAME
+  # JSON array of {name, path}: read-only folders at /workspace/projects/<name>.
+  # Consumed by CarapaBox at start; never set in the container.
+  - PROJECT_MOUNTS

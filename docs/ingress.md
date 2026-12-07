@@ -158,7 +158,9 @@ running alongside them.
 recycled, including after a sandbox is deleted: an old SSH command must not connect
 to a different sandbox. If the range fills, extend it in both controller and proxy
 configuration and recreate the proxy. Existing reservations cannot be excluded.
-Back up the private ingress directory with the controller's state.
+Back up the private ingress directory with the controller's state. A damaged
+reservation file disables only its own port and is reported in the log and
+`routes.json`.
 
 Only `$INGRESS_STATE_HOST_DIR/runtime` is mounted in ingress, read-only. Its snapshot
 contains addresses and route metadata. The sibling `compose` directory contains
@@ -231,3 +233,25 @@ is granted to the app.
 Board exposes this through project settings and its project-scoped `publish_app`
 and `get_published_app` tools. Board pins the stack, instance, service and
 publication ID, and requires editor access to the owner of a shared sandbox.
+
+### Board App tab bridge
+
+Setting `NGINX_PROXY_APP_BRIDGE_ORIGIN` to the board's browser-facing `http(s)`
+origin (for example `https://board.example.com`, with no path, query, hash, or
+credentials) adds `proxy_set_header Accept-Encoding ""` and a `sub_filter` rule
+to every generated nginx route (primary, extra, and published app routes) so
+HTML responses receive `<script src="<origin>/app-bridge.js"></script>` before
+the first `</body>` tag. This lets the board App tab offer "Pick element" on
+static or non-instrumented pages without changing their HTML; external nginx
+must be built with `ngx_http_sub_module` (official nginx images are) or
+`nginx -t` will reject the route. Limits: non-HTML responses and pages without
+`</body>` get no tag; the first literal `</body>` matches even inside an inline
+script; a page's CSP can block the script; upstream responses on these routes
+are uncompressed; direct visitors outside the board still load the no-op script;
+and pages can opt out with `<meta name="carapa-app-bridge" content="off">`.
+After changing this setting and restarting the controller, stack routes (primary
+and extra) and enabled app publication routes are regenerated automatically on
+startup and every 60 seconds by the background proxy reconciler (as well as on
+sandbox start, alias changes, or republish). Re-publishing an app with its own
+earlier stored hostname (whether currently enabled or unpublished) is allowed as
+long as no other route has taken that name.

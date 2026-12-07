@@ -155,7 +155,7 @@ test('Claude launch registers project MCP servers so a changed set restarts the 
   const command = claudeLaunch(run, '', [{ name: 'carapa-mail', url: 'http://api-relay:8080/carapa-mail/mcp' }]).command;
   const flag = command.find((arg) => arg.startsWith('--mcp-config=')) ?? '';
   expect(JSON.parse(flag.slice('--mcp-config='.length))).toEqual({
-    mcpServers: { 'carapa-mail': { type: 'http', url: 'http://api-relay:8080/carapa-mail/mcp' } },
+    mcpServers: { 'carapa-mail': { type: 'http', url: 'http://api-relay:8080/carapa-mail/mcp', timeout: 100_000_000 } },
   });
 });
 
@@ -564,6 +564,45 @@ test('a run waiting only on a background task that never finishes is abandoned a
   expect(readFileSync(join(run.runDir, 'agent-stderr.log'), 'utf8')).toContain('abandoned background tasks');
   expect(events(run.runDir).at(-1).status).toBe('completed');
   expect(isAlive(Number(readFileSync(join(run.runDir, 'pid'), 'utf8')))).toBe(false);
+});
+
+const userMessages = (capture: string) => readFileSync(capture, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  .filter(message => message.type === 'user').map(message => String(message.message.content));
+
+test.each([
+  ['an idle sandbox', 'idle'],
+  ['unreadable sandbox CPU time', 'missing'],
+])('a run idly waiting on a background task reminds the agent once, with %s', async (_label, cpu) => {
+  const f = fixture();
+  const cpuStat = join(f.root, 'cpu.stat');
+  if (cpu === 'idle') writeFileSync(cpuStat, 'usage_usec 1000\nuser_usec 900\n');
+  const run = f.turn('background-reminded', 'background-stop', {}, {
+    CARAPA_BACKGROUND_NUDGE_SECONDS: '0.3', CARAPA_BACKGROUND_IDLE_LIMIT_SECONDS: '5', CARAPA_CGROUP_CPU_STAT: cpuStat, CARAPA_PERSIST_TURN_TIMEOUT: '10',
+  });
+  expect(await runClaudeHarness(run)).toBe(0);
+  expect(messages(run.runDir)).toEqual(['turn 1: background-stop', 'turn 2: stopped the finished watcher']);
+  const reminders = userMessages(f.capture).filter(text => text.startsWith('[Carapa runtime]'));
+  expect(reminders).toHaveLength(1);
+  expect(reminders[0]).toContain('Fixture agent');
+  expect(readFileSync(join(run.runDir, 'agent-stderr.log'), 'utf8')).toContain('reminded the agent');
+  expect(events(run.runDir).at(-1).status).toBe('completed');
+});
+
+test('a run waiting on a background task while the sandbox is busy is not reminded', async () => {
+  const f = fixture();
+  const cpuStat = join(f.root, 'cpu.stat');
+  // About 20 cores busy: the background work is still running.
+  let usec = 0;
+  const busy = setInterval(() => writeFileSync(cpuStat, `usage_usec ${usec += 1_000_000}\n`), 50);
+  try {
+    const run = f.turn('background-busy', 'background-stop', {}, {
+      CARAPA_BACKGROUND_NUDGE_SECONDS: '0.2', CARAPA_BACKGROUND_IDLE_LIMIT_SECONDS: '1', CARAPA_CGROUP_CPU_STAT: cpuStat, CARAPA_PERSIST_TURN_TIMEOUT: '10',
+    });
+    expect(await runClaudeHarness(run)).toBe(0);
+    expect(messages(run.runDir)).toEqual(['turn 1: background-stop']);
+    expect(userMessages(f.capture).some(text => text.startsWith('[Carapa runtime]'))).toBe(false);
+    expect(readFileSync(join(run.runDir, 'agent-stderr.log'), 'utf8')).toContain('abandoned background tasks');
+  } finally { clearInterval(busy); }
 });
 
 test('a single background task can be stopped while the run waits, and the run then ends', async () => {

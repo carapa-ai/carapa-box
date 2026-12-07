@@ -1,9 +1,10 @@
 import { controlAppPublication } from './app-publications.js';
-import { afterAll, beforeAll, expect, test } from 'bun:test';
+import { afterAll, beforeAll, expect, spyOn, test } from 'bun:test';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { INGRESS_CONTAINER, assertIngressStatePrivate, atomicJson, checkIngressRoute, reconcileIngress, requireIngressSandbox, reserveIngressPort, setIngressProjectActive, setIngressSsh } from './ingress.js';
+import { INGRESS_CONTAINER, assertIngressStatePrivate, atomicJson, checkIngressRoute, readIngressSsh, reconcileIngress, requireIngressSandbox, reserveIngressPort, setIngressProjectActive, setIngressSsh } from './ingress.js';
+import { logger } from './logger.js';
 import { onlyMissingDockerObjects } from './utils.js';
 import { reserveInstanceNetwork } from './compose/network-reservations.js';
 
@@ -420,4 +421,142 @@ test('checkIngressRoute resolves when the route is published and acknowledged', 
     await checkIngressRoute(22042, deps);
     expect(calls).toHaveLength(1);
     expect(calls[0]).toContain(INGRESS_CONTAINER);
+});
+
+test('a damaged reservation disables only its own port, logs once per content, and keeps discovery failures fail-closed', async () => {
+    const name = 'agent_egress_demo';
+    const container = {
+        Id: 'd'.repeat(64), Name: '/demo-web-1', State: { Running: true },
+        Config: { Labels: { 'com.docker.compose.project': 'demo', 'com.docker.compose.service': 'web' } },
+        HostConfig: { Runtime: 'runc' },
+        NetworkSettings: { Networks: { [name]: { IPAddress: '172.26.2.10' } }, Ports: {} },
+    };
+    const ingress = {
+        State: { Running: true },
+        HostConfig: { Sysctls: { 'net.ipv4.ip_forward': '0', 'net.ipv6.conf.all.forwarding': '0' } },
+        NetworkSettings: { Networks: { carapa_ingress_edge: { IPAddress: '172.29.255.2' }, [name]: { IPAddress: '172.26.2.2' } } },
+    };
+    let inspectIngressFail = false;
+    const deps = {
+        directory: path.join(root, 'damaged-reconcile'),
+        execDocker: async (args: string[]) => {
+            const ok = (value: unknown) => ({ status: 0, stdout: typeof value === 'string' ? value : JSON.stringify(value), stderr: '' });
+            if (args[0] === 'inspect') {
+                if (args[1] === INGRESS_CONTAINER) {
+                    if (inspectIngressFail) return { status: 1, stdout: '', stderr: 'ingress inspect failed' };
+                    return ok([ingress]);
+                }
+                return ok([container]);
+            }
+            if (args[0] === 'ps') return ok(container.Id);
+            if (args[0] === 'network' && args[1] === 'ls') return ok(name);
+            if (args[0] === 'network' && args[1] === 'inspect') {
+                return ok([{ Name: name, Internal: true, Driver: 'bridge', EnableIPv6: false, IPAM: { Config: [{ Subnet: '172.26.2.0/24' }] } }]);
+            }
+            throw new Error(`Unexpected command ${args.join(' ')}`);
+        },
+    };
+    const portsDir = path.join(deps.directory, 'ports');
+    const damagedFile = path.join(portsDir, '22001.json');
+    await fs.mkdir(portsDir, { recursive: true });
+    await fs.writeFile(damagedFile, '', 'utf8');
+    const validPort = await reserveIngressPort({ project: 'demo', service: 'web', kind: 'http', targetPort: 80 }, deps);
+    expect(validPort).not.toBe(22001);
+    await atomicJson(path.join(deps.directory, 'targets/demo.json'), [{ service: 'web', targetPort: 80 }]);
+    await setIngressProjectActive('demo', true, deps);
+
+    const warn = spyOn(logger, 'warn').mockImplementation(() => logger);
+    try {
+        const first = await reconcileIngress(deps);
+        expect(first.error).toBeUndefined();
+        expect(first.damaged).toEqual(['22001.json']);
+        expect(first.routes.map((route: { listenPort: number }) => route.listenPort)).toEqual([validPort]);
+        const persisted = JSON.parse(await fs.readFile(path.join(deps.directory, 'runtime/routes.json'), 'utf8'));
+        expect(persisted.damaged).toEqual(['22001.json']);
+        expect(persisted.routes.map((route: { listenPort: number }) => route.listenPort)).toEqual([validPort]);
+        expect(warn.mock.calls).toHaveLength(1);
+        expect(JSON.stringify(warn.mock.calls[0])).toContain('22001.json');
+
+        const second = await reconcileIngress(deps);
+        expect(second.routes.map((route: { listenPort: number }) => route.listenPort)).toEqual([validPort]);
+        expect(second.damaged).toEqual(['22001.json']);
+        expect(warn.mock.calls).toHaveLength(1);
+
+        // New damaged content (listenPort mismatch) logs once again, then stays deduplicated.
+        await fs.writeFile(damagedFile, JSON.stringify({ project: 'demo', service: 'other', targetPort: 80, kind: 'http', listenPort: 22005 }), 'utf8');
+        const third = await reconcileIngress(deps);
+        expect(third.routes.map((route: { listenPort: number }) => route.listenPort)).toEqual([validPort]);
+        expect(third.damaged).toEqual(['22001.json']);
+        expect(warn.mock.calls).toHaveLength(2);
+        await reconcileIngress(deps);
+        expect(warn.mock.calls).toHaveLength(2);
+
+        // Missing required string fields also classify as damaged rather than coercing undefined.
+        await fs.writeFile(damagedFile, JSON.stringify({ targetPort: 80, kind: 'http', listenPort: 22001 }), 'utf8');
+        const fourth = await reconcileIngress(deps);
+        expect(fourth.routes.map((route: { listenPort: number }) => route.listenPort)).toEqual([validPort]);
+        expect(fourth.damaged).toEqual(['22001.json']);
+        expect(warn.mock.calls).toHaveLength(3);
+
+        // Failing docker inspect of the ingress container still fails globally closed.
+        inspectIngressFail = true;
+        const revoked = await reconcileIngress(deps);
+        expect(revoked.routes).toEqual([]);
+        expect(revoked.error).toContain('ingress inspect failed');
+        const persistedRevoked = JSON.parse(await fs.readFile(path.join(deps.directory, 'runtime/routes.json'), 'utf8'));
+        expect(persistedRevoked.routes).toEqual([]);
+    } finally {
+        warn.mockRestore();
+    }
+});
+
+test('reserveIngressPort never overwrites a damaged hash slot, fsyncs before link, and SSH helpers ignore damaged files', async () => {
+    const unusedDocker = async () => { throw new Error('execDocker should not be called'); };
+    const target = { project: 'demo', service: 'svc', targetPort: 80, kind: 'http' as const };
+    const cleanDeps = { directory: path.join(root, 'damaged-slot-clean'), execDocker: unusedDocker };
+    expect(await reserveIngressPort(target, cleanDeps)).toBe(22001);
+
+    const deps = { directory: path.join(root, 'damaged-slot-occupied'), execDocker: unusedDocker };
+    const portsDir = path.join(deps.directory, 'ports');
+    const damagedFile = path.join(portsDir, '22001.json');
+    await fs.mkdir(portsDir, { recursive: true });
+    await fs.writeFile(damagedFile, '{corrupt', 'utf8');
+
+    const events: string[] = [];
+    const realOpen = fs.open.bind(fs);
+    const realLink = fs.link.bind(fs);
+    const openSpy = spyOn(fs, 'open').mockImplementation(async (file, flags, mode) => {
+        const handle = await realOpen(file, flags, mode);
+        const realSync = handle.sync.bind(handle);
+        handle.sync = async () => {
+            events.push(`sync:${path.basename(String(file))}`);
+            return realSync();
+        };
+        return handle;
+    });
+    const linkSpy = spyOn(fs, 'link').mockImplementation(async (existingPath, newPath) => {
+        events.push(`link:${path.basename(String(existingPath))}->${path.basename(String(newPath))}`);
+        return realLink(existingPath, newPath);
+    });
+    let allocated: number;
+    try {
+        allocated = await reserveIngressPort(target, deps);
+    } finally {
+        openSpy.mockRestore();
+        linkSpy.mockRestore();
+    }
+    expect(allocated).not.toBe(22001);
+    expect(allocated).toBeGreaterThanOrEqual(22000);
+    expect(allocated).toBeLessThanOrEqual(22005);
+    expect(await fs.readFile(damagedFile, 'utf8')).toBe('{corrupt');
+
+    const linkIndex = events.findIndex(event => event.endsWith(`->${allocated}.json`));
+    expect(linkIndex).toBeGreaterThan(0);
+    const tempName = events[linkIndex].slice('link:'.length, events[linkIndex].indexOf('->'));
+    const syncIndex = events.indexOf(`sync:${tempName}`);
+    expect(syncIndex).toBeGreaterThanOrEqual(0);
+    expect(syncIndex).toBeLessThan(linkIndex);
+
+    expect(await readIngressSsh('demo', 'agent', deps)).toEqual({ enabled: false });
+    expect(await setIngressSsh('demo', 'agent', false, deps)).toBeUndefined();
 });

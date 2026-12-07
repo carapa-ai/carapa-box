@@ -17,14 +17,15 @@ import { dirname, join } from 'node:path';
 import { daemonIdentity, sendProtocol as send, startProtocolDaemon } from '../protocol/daemon';
 import { readJournal, decodeObject } from '../protocol/journal';
 import { requestAcp, type AcpMethods, type AcpRequest } from '../protocol/acp';
-import { carapaMailMcpServers } from '../carapa-mail';
+import { relayMcpServers } from '../carapa-mail';
 import type { RunContext } from '../contracts';
 import { acquireSessionLock, releaseSessionLock, sessionBusy } from '../sessions';
 import { atomicWrite, writeRunFile } from '../files';
 import { containerInstanceId, isAlive, listDescendantPids, matchesCurrentInstance, signalPid, terminateProcessTree } from '../processes';
 import { startResourceGuard } from '../resource-guard';
 import { stopRequestedPath } from '../stop';
-import type { AcpHarnessContract } from './contracts';
+import type { AcpHarnessContract, AcpMcpServer } from './contracts';
+import { AcpQuestions } from './questions';
 import { availableModels } from './models';
 import { OmpAcpRunV1Adapter } from '../omp-v1';
 import { HermesAcpRunV1Adapter } from '../hermes-v1';
@@ -44,7 +45,7 @@ export interface TranslationState {
   providerFailure?: string;
 }
 
-const boardMcpServers = [
+const boardMcpServers: AcpMcpServer[] = [
   {
     name: 'carapa-board',
     type: 'http',
@@ -114,19 +115,12 @@ function permissionReply(message: Json): Json | null {
       },
     };
   }
+  // A question the contract cannot show: skipped, so the agent goes on without an answer nobody gave.
   if (message.method === 'cursor/ask_question' && message.id != null) {
     return {
       jsonrpc: '2.0',
       id: message.id,
-      result: {
-        outcome: {
-          outcome: 'answered',
-          answers: (message.params?.questions ?? []).map((question: Json) => ({
-            questionId: question.id,
-            selectedOptionIds: [question.options?.[0]?.id ?? ''],
-          })),
-        },
-      },
+      result: { outcome: { outcome: 'skipped', reason: 'The question could not be shown' } },
     };
   }
   if (message.method === 'cursor/create_plan' && message.id != null) {
@@ -325,6 +319,40 @@ async function runContractRequests(
   }
 }
 
+// Vibe's wording when a session still has a turn in flight; configuration is refused until it ends.
+const STALE_TURN = /turn is already running/i;
+const STALE_TURN_RETRY_MS = 250;
+const STALE_TURN_ATTEMPTS = 40;
+
+function errorText(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (error && typeof error === 'object' && typeof (error as { message?: unknown }).message === 'string') {
+    return (error as { message: string }).message;
+  }
+  return String(error);
+}
+
+/** Runs the configuration requests. `restoredSessionId` names a session a new agent process just
+ * reloaded: that session may still hold the turn the previous process was running when it died
+ * (a sandbox restart), which the agent resumes on load and which blocks configuration. That turn
+ * belongs to no run any more, so it is cancelled and the configuration retried. */
+async function configureSession(
+  rpc: Parameters<typeof runContractRequests>[0],
+  requests: AcpRequest[],
+  restoredSessionId: string,
+): Promise<void> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await runContractRequests(rpc, requests);
+      return;
+    } catch (error) {
+      if (!restoredSessionId || attempt >= STALE_TURN_ATTEMPTS || !STALE_TURN.test(errorText(error))) throw error;
+      send(rpc.fifo, { jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: restoredSessionId } });
+      await Bun.sleep(STALE_TURN_RETRY_MS);
+    }
+  }
+}
+
 function rememberModel(sessionDir: string, response: Json, harness: string, initialized: Json): void {
   const model = response.result?.models?.currentModelId;
   if (typeof model === 'string' && model) writeFileSync(join(sessionDir, 'model_id'), model);
@@ -344,8 +372,11 @@ function initializeControl(runDir: string, harness: string, pid: number, session
   atomicWrite(join(runDir, 'agent-control.json'), JSON.stringify({ version: 1, harness, pid, sessionId, turnId }));
 }
 
-/** `onSteer` is set when a message can be sent now: between prompts, or mid-turn for an agent that takes one. */
-function handleControls(runDir: string, fifo: string | null, sessionId: string, onSteer?: (text: string) => void): boolean {
+/** `onSteer` is set when a message can be sent now: between prompts, or mid-turn for an agent that takes one.
+ * `questions` holds the agent's open questions: an answer goes to them, and an interrupt cancels them. */
+function handleControls(
+  runDir: string, fifo: string | null, sessionId: string, onSteer?: (text: string) => void, questions?: AcpQuestions,
+): boolean {
   const requests = join(runDir, 'control-requests');
   let interrupted = false;
   let names: string[] = [];
@@ -356,19 +387,20 @@ function handleControls(runDir: string, fifo: string | null, sessionId: string, 
   }
   const controls = names.filter((value) => value.endsWith('.json')).map((name) => {
     try {
-      const { action = '', text } = JSON.parse(readFileSync(join(requests, name), 'utf8'));
-      return { name, action, text: text as unknown };
+      const { action = '', text, requestId, answers } = JSON.parse(readFileSync(join(requests, name), 'utf8'));
+      return { name, action, text: text as unknown, requestId: String(requestId), answers: answers as unknown };
     } catch {
       // Malformed controls receive the same explicit failure as unknown ones.
-      return { name, action: '', text: undefined };
+      return { name, action: '', text: undefined, requestId: '', answers: undefined };
     }
   });
   // Interrupts first: a message read in the same pass must not start a turn after the cancel.
   controls.sort((a, b) => Number(b.action === 'interrupt') - Number(a.action === 'interrupt'));
-  for (const { name, action, text } of controls) {
+  for (const { name, action, text, requestId, answers } of controls) {
     const source = join(requests, name);
     const target = join(runDir, 'control-responses', name);
     if (action === 'interrupt') {
+      questions?.cancelAll();
       // No fifo, or a supervisor that is already gone: there is no turn left to cancel.
       if (fifo) {
         try {
@@ -377,6 +409,13 @@ function handleControls(runDir: string, fifo: string | null, sessionId: string, 
       }
       atomicWrite(target, JSON.stringify({ ok: true, result: {} }));
       interrupted = true;
+    } else if (action === 'answerUserInput' && questions) {
+      try {
+        questions.answer(requestId, answers);
+        atomicWrite(target, JSON.stringify({ ok: true, result: {} }));
+      } catch (error) {
+        atomicWrite(target, JSON.stringify({ ok: false, error: error instanceof Error ? error.message : String(error) }));
+      }
     } else if (action === 'steer' && onSteer && !interrupted && typeof text === 'string' && text) {
       onSteer(text);
       atomicWrite(target, JSON.stringify({ ok: true, result: {} }));
@@ -490,7 +529,7 @@ export async function runAcpHarness(context: RunContext, contract: AcpHarnessCon
       let daemonOutputOffset = 0;
       daemonPid = readPid(join(sessionDir, 'daemon.pid'));
       // Agents receive MCP servers only when a session starts, so a changed set needs a new process.
-      const projectMcpServers = (await guarded(carapaMailMcpServers())).map(({ name, url }) => ({ name, type: 'http', url, headers: [] }));
+      const projectMcpServers = (await guarded(relayMcpServers())).map(({ name, url }): AcpMcpServer => ({ name, type: 'http', url, headers: [] }));
       const mcpIdentity = JSON.stringify(projectMcpServers.map(({ name }) => name));
       const launchIdentity = contract.launchIdentity?.(context) ?? '';
       const newDaemon = Boolean(context.args.sessionId && context.args.sessionId !== trim(join(sessionDir, 'session_id'))) || daemonPid === null || !isAlive(daemonPid) || daemonIdentity(fifo)?.pid !== daemonPid
@@ -500,9 +539,15 @@ export async function runAcpHarness(context: RunContext, contract: AcpHarnessCon
       if (newDaemon && daemonPid !== null && daemonIdentity(fifo)?.pid === daemonPid) await terminateProcessTree(daemonPid);
       // A hard stop that landed while the crashed agent was ending must not be followed by a replacement.
       if (restarting && existsSync(stopRequestedPath(context.runDir))) throw new Error('run was stopped while the agent restarted');
+      let mcpServers: AcpMcpServer[] = [];
+      let launchedAtMs = 0;
       if (newDaemon) {
         if (persistent) await reapSiblingVariants(context, sessionsRoot, key);
         clearRuntimeFiles(sessionDir, false);
+        // Before the launch: an agent that reads MCP servers from its own configuration loads them at start.
+        const servers = [...boardMcpServers, ...projectMcpServers];
+        mcpServers = contract.sessionMcpServers?.(context, servers) ?? servers;
+        launchedAtMs = Date.now();
         pendingLaunch = startDaemon(context, contract, sessionDir, rememberedSessionId, launchAbort.signal);
         const launched = await guarded(pendingLaunch);
         pendingLaunch = null;
@@ -528,6 +573,8 @@ export async function runAcpHarness(context: RunContext, contract: AcpHarnessCon
         cursor,
       };
       let sessionId = trim(join(sessionDir, 'session_id'));
+      // Set when this new process reloaded a session another process ran: see configureSession.
+      let restoredSessionId = '';
 
       if (newDaemon) {
         const initialized = await guarded(request(rpc, 'initialize', {
@@ -535,13 +582,12 @@ export async function runAcpHarness(context: RunContext, contract: AcpHarnessCon
           clientCapabilities: {
             fs: { readTextFile: false, writeTextFile: false },
             terminal: false,
+            ...(contract.formElicitation ? { elicitation: { form: {} } } : {}),
           },
           clientInfo: { name: 'carapa-agent-runtime', version: '2' },
         }));
         await guarded(runContractRequests(rpc, contract.afterInitialize?.(context) ?? []));
 
-        const servers = [...boardMcpServers, ...projectMcpServers];
-        const mcpServers = contract.sessionMcpServers?.(context, servers) ?? servers;
         if (rememberedSessionId) {
           try {
             if (contract.restore === 'load') {
@@ -560,6 +606,11 @@ export async function runAcpHarness(context: RunContext, contract: AcpHarnessCon
               rememberModel(sessionDir, restored, contract.id, initialized);
             }
             sessionId = rememberedSessionId;
+            if (contract.restore === 'load' || contract.restore === 'resume') {
+              restoredSessionId = rememberedSessionId;
+              // A turn the dead process left running would otherwise take this run's prompt as a second turn.
+              send(fifo, { jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: restoredSessionId } });
+            }
           } catch (error) {
             if (error instanceof RecoveryInterrupted) throw error;
             writeRunFile(context.runDir, 'persistent_resume_failed', rememberedSessionId);
@@ -597,6 +648,7 @@ export async function runAcpHarness(context: RunContext, contract: AcpHarnessCon
         probe.finish('completed', { stopReason: 'end_turn' });
         return 0;
       }
+      if (newDaemon && contract.mcpReady) await guarded(contract.mcpReady(context, launchedAtMs));
       if (contract.sessionIdentity && contract.sessionIdentityPath) {
         const identityPath = contract.sessionIdentityPath(context, sessionId);
         mkdirSync(dirname(identityPath), { recursive: true, mode: 0o700 });
@@ -608,7 +660,7 @@ export async function runAcpHarness(context: RunContext, contract: AcpHarnessCon
         thinking: trim(join(sessionDir, 'configured_thinking')),
         defaultModel: trim(join(sessionDir, 'default_model')),
       };
-      await guarded(runContractRequests(rpc, contract.configure?.(context, sessionId, currentConfiguration) ?? []));
+      await guarded(configureSession(rpc, contract.configure?.(context, sessionId, currentConfiguration) ?? [], restoredSessionId));
       restartWatch?.stop();
       restarting = false;
       const desiredConfiguration = contract.desiredConfiguration?.(context);
@@ -627,6 +679,7 @@ export async function runAcpHarness(context: RunContext, contract: AcpHarnessCon
         : context.args.model.trim();
       writer ??= new RunV1Writer(context.runDir, { format: 'carapa-run', version: 1, harness: contract.id, requestedModel: v1RequestedModel || null });
       const runWriter = writer;
+      const questions = new AcpQuestions(runWriter, fifo, contract.question, () => v1?.questionAnswered?.());
       v1 ??= contract.createV1
         ? contract.createV1(context, runWriter, Boolean(rememberedSessionId))
         : contract.id === 'cursor-acp'
@@ -709,12 +762,23 @@ export async function runAcpHarness(context: RunContext, contract: AcpHarnessCon
       const timeoutSeconds = Number(context.env.CARAPA_PERSIST_TURN_TIMEOUT || context.env.PERSIST_TURN_TIMEOUT || 9_800);
       const timeoutMs = Math.max(1, timeoutSeconds) * 1_000;
       let deadline = Date.now() + timeoutMs;
+      let lastTick = Date.now();
+      /** The turn clock stands still while a question waits for the user. */
+      const turnOpen = () => {
+        const now = Date.now();
+        if (questions.pending) deadline += now - lastTick;
+        lastTick = now;
+        return now < deadline;
+      };
       const background = contract.background?.(context, sessionId, sessionDir);
       let publishedTasks = '[]';
       /** Prompts replaced by a mid-turn message before they returned. */
       const superseded = new Set<string>();
       // Sub-agent tokens, which no prompt reports; written once, before the run ends.
       const unreported = { inputTokens: 0, outputTokens: 0, cachedReadTokens: 0, totalTokens: 0 };
+      /** A question waits for the user's answer; everything else gets its automatic reply. */
+      const replyTo = (message: Json) =>
+        questions.consume(message) ? null : contract.reply ? contract.reply(message) : permissionReply(message);
       const pollBackground = (promptReturned: boolean) => {
         const state = background!.poll(promptReturned);
         for (const message of state.updates) {
@@ -744,7 +808,7 @@ export async function runAcpHarness(context: RunContext, contract: AcpHarnessCon
           for (const message of readMessages(daemonOutput, turnCursor, rawAcpPath)) {
             if (background!.replayed(message)) continue;
             v1?.consume(message);
-            const reply = contract.reply ? contract.reply(message) : permissionReply(message);
+            const reply = replyTo(message);
             if (reply) send(fifo, reply);
             translateAcpMessage(message, translation);
             if (superseded.has(String(message.id)) && message.method == null && message.result && typeof message.result === 'object')
@@ -754,7 +818,7 @@ export async function runAcpHarness(context: RunContext, contract: AcpHarnessCon
           // A sub-agent's report starts the main agent's next turn within moments.
           if (!state.busy && Date.now() - quietSince > BACKGROUND_TURN_GRACE_MS) return null;
           const steers: string[] = [];
-          interrupted = handleControls(context.runDir, fifo, sessionId, text => steers.push(text)) || interrupted;
+          interrupted = handleControls(context.runDir, fifo, sessionId, text => steers.push(text), questions) || interrupted;
           if (interrupted) return null;
           if (steers.length) return steers.join('\n\n');
           if (!isAlive(activeDaemonPid)) throw new Error(`${contract.id} daemon exited while sub-agents were running`);
@@ -768,7 +832,7 @@ export async function runAcpHarness(context: RunContext, contract: AcpHarnessCon
         for (const message of readMessages(daemonOutput, turnCursor, rawAcpPath)) {
           if (background?.replayed(message)) continue;
           v1?.consume(message);
-          const reply = contract.reply ? contract.reply(message) : permissionReply(message);
+          const reply = replyTo(message);
           try {
             if (reply) send(fifo, reply);
           } catch (error) {
@@ -793,11 +857,11 @@ export async function runAcpHarness(context: RunContext, contract: AcpHarnessCon
       };
       try {
        for (;;) {
-        while (Date.now() < deadline && !completion) {
+        while (turnOpen() && !completion) {
           stopDuringRetry();
           const steers: string[] = [];
           interrupted = handleControls(context.runDir, fifo, sessionId,
-            contract.steerMidTurn && !interrupted ? text => steers.push(text) : undefined) || interrupted;
+            contract.steerMidTurn && !interrupted ? text => steers.push(text) : undefined, questions) || interrupted;
           if (steers.length) {
             // The agent ends the running prompt at once and carries its work on under the new one.
             superseded.add(String(promptId));
@@ -810,7 +874,7 @@ export async function runAcpHarness(context: RunContext, contract: AcpHarnessCon
           completion = drainTurn() ?? completion;
           if (completion && !completion.error && !translation.providerFailure &&
               (completion.result?.stopReason ?? completion.result?.stop_reason) === 'end_turn' && runWriter.toolCallRecovery.needed()) {
-            interrupted = handleControls(context.runDir, fifo, sessionId) || interrupted || existsSync(join(context.runDir, 'turn_interrupt'));
+            interrupted = handleControls(context.runDir, fifo, sessionId, undefined, questions) || interrupted || existsSync(join(context.runDir, 'turn_interrupt'));
             if (!interrupted) {
               const correction = runWriter.correctToolCall();
               promptId = rpc.nextId++;
@@ -844,6 +908,7 @@ export async function runAcpHarness(context: RunContext, contract: AcpHarnessCon
       } finally {
         guard.stop();
         retireTurnDescendants(activeDaemonPid, baseline);
+        questions.cancelAll();
       }
       if (!completion) throw new Error(`${contract.id} turn timed out`);
       const stopReason = String(completion.result?.stopReason ?? completion.result?.stop_reason ?? '');

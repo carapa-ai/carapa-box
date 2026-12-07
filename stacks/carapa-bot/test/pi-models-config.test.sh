@@ -100,4 +100,23 @@ for malformed in '{"packages":"x"}' '{"packages":{"a":1}}' '{"packages":[1]}' '{
   [ -z "$(compgen -G "${settings_file}.??????" || true)" ]
 done
 
+# An invalid Pi models template must warn and continue, leaving models.json untouched.
+bad_pi_template="$test_home/bad-pi-models.json"
+printf '{"providers": {\n' > "$bad_pi_template"
+cp "$models_file" "$test_home/models-before.json"
+pi_err="$test_home/pi-template-err.log"
+HOME="$test_home" \
+PI_CODING_AGENT_DIR="$config_dir" \
+PI_MODELS_TEMPLATE="$bad_pi_template" \
+PRIME_AGENT_MODELS_TEMPLATE=/nonexistent \
+PRIME_AGENT_SETTINGS_TEMPLATE=/nonexistent \
+OMP_MODELS_TEMPLATE=/nonexistent \
+OMP_SETTINGS_TEMPLATE=/nonexistent \
+OMP_LSP_TEMPLATE=/nonexistent \
+CARAPA_SKIP_LOCAL_RESPONDER=1 \
+  bash "$root/entrypoint.sh" /bin/true 2>"$pi_err"
+grep -F "WARNING:" "$pi_err" | grep -Fq "$bad_pi_template"
+cmp -s "$test_home/models-before.json" "$models_file"
+[ -z "$(compgen -G "${config_dir}/.models.json.tmp.*" || true)" ]
+
 echo "Pi managed model configuration tests passed"

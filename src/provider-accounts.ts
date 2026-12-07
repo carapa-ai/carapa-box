@@ -1,22 +1,23 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import * as z from 'zod';
 import { execDocker, resolveStackAndProject, unquoteEnvValue } from './utils.js';
-import { getEgressProxyCodeDir, getEgressProxyDir } from './config.js';
+import { getEgressProxyCodeDir, getEgressProxyDir, listStacks } from './config.js';
 import { getStackStatus, toHostPath } from './compose/client.js';
 import { scheduleNetworkPolicyReload } from './network-policy.js';
 import { logger } from './logger.js';
 import { fetchAccountUsage, inspectProviderKey, fetchMistralBudget, parseMuseUsage } from './provider-usage.js';
-import { fetchAccountModels } from './provider-models.js';
+import { fetchAccountModels, KEY_MODEL_PROVIDERS, keyModelHeaders } from './provider-models.js';
 // Runtime-shared registry and OAuth formats, not a second refresh implementation.
 // @ts-ignore -- plain Node module also used by the standalone relay
 import { antigravityUserAgent, oauthAdapters, readRelayConfigs, selectClientRoute } from '../egress-proxy/api-relay/api-relay.mjs';
 // @ts-ignore -- shared with the standalone relay
-import { ACCOUNT_PROVIDERS, CODE_HOST_PROVIDERS, INTEGRATION_PROVIDERS, RESERVED_ROUTES, accountId, accountTarget, integrationRoute, isKeyProvider, readAccountRegistry, validAllowRules, validCapacity, validContainers, validExpiryDate, validHost, validPathPrefix, validProjectRef, validRouteName, validTier, validTokenAuth, validWorkspaceId } from '../egress-proxy/api-relay/provider-account-config.mjs';
+import { ACCOUNT_PROVIDERS, CODE_HOST_PROVIDERS, INTEGRATION_PROVIDERS, RESERVED_ROUTES, accountId, accountTarget, integrationRoute, isKeyProvider, readAccountRegistry, readMcpServiceRegistry, routeDefined, validAllowRules, validCapacity, validContainers, validExpiryDate, validHost, validMcpPath, validPathPrefix, validProjectRef, validRouteName, validTier, validTokenAuth, validWorkspaceId } from '../egress-proxy/api-relay/provider-account-config.mjs';
 // @ts-ignore -- shared encryption at rest for the account store
 import { configureCredentialSealing, credentialText, parseCredentialText } from '../egress-proxy/api-relay/credential-crypto.mjs';
 // @ts-ignore -- the same callback validation runs again inside the login worker
-import { authorization, validateCallback } from '../egress-proxy/provider-login/worker.mjs';
+import { antigravityResponse, authorization } from '../egress-proxy/provider-login/worker.mjs';
 
 type ProjectRef = { stack: string; instance: string };
 type AllowRule = { method: string; path: string };
@@ -24,7 +25,7 @@ type TokenAuth = { type: 'bearer' } | { type: 'header'; name: string } | { type:
 type Account = { id: string; credentialId: string; provider: string; label: string; scope: 'shared' | 'client' | 'project'; client?: string; tier?: string; capacity?: number; workspaceId?: string; host?: string; expiresAt?: string;
   /** Project integrations: the sandbox instance, its containers and the API calls the token may serve;
    * a custom one also names its route, base path and how the token is sent. */
-  project?: ProjectRef; containers?: string[]; allow?: AllowRule[]; route?: string; pathPrefix?: string; auth?: TokenAuth };
+  project?: ProjectRef; containers?: string[]; allow?: AllowRule[]; route?: string; pathPrefix?: string; auth?: TokenAuth; mcpPath?: string };
 /** The last daily or save-time check of a key, kept in memory only. */
 type KeyStatus = { keyCheck: 'valid' | 'rejected'; keyCheckedAt: number; providerExpiresAt?: string };
 /** Matches the account that holds the provider's credential for this scope (shared, or one relay client). */
@@ -41,7 +42,37 @@ type Options = { directory: string; hostDirectory: string; clientsDirectory: str
   /** A project integration was saved or removed: its host may change the relay's egress allowlist. */
   onIntegrationsChanged?: () => void;
   /** The relay's own env file; its RELAY_REQUIRE_KNOWN_CLIENTS decides how the relay matches clients. */
-  relayEnvFile?: string };
+  relayEnvFile?: string;
+  /** Registered stacks whose `.harness/active/selection.json` may describe `harnessVolume`. */
+  listStacks?: () => Promise<Array<{ path: string }>> };
+
+type LoginHarnessStatus = { harness: string; installed: boolean };
+type LoginHarnesses = Record<string, LoginHarnessStatus>;
+const LOGIN_HARNESS_PACKAGES: Readonly<Record<string, string>> = {
+  anthropic: 'claude',
+  codex: 'codex',
+  antigravity: 'antigravity-acp',
+  meta: 'muse',
+  xai: 'grok',
+  cursor: 'cursor',
+};
+
+const HarnessSelectionSchema = z.object({
+  volume: z.string(),
+  manifest: z.object({
+    harnesses: z.record(z.string(), z.unknown()),
+  }),
+});
+
+/** Reads a stack's active harness selection when it matches `volume`; returns undefined if missing, for another volume, or malformed. */
+async function readVolumeHarnesses(stackPath: string, volume: string): Promise<Record<string, unknown> | undefined> {
+  try {
+    const parsed = HarnessSelectionSchema.safeParse(JSON.parse(await fs.promises.readFile(path.join(stackPath, '.harness', 'active', 'selection.json'), 'utf8')));
+    return parsed.success && parsed.data.volume === volume ? parsed.data.manifest.harnesses : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /** A refusal whose message is safe to show the admin (never contains provider output or the key). */
 export class ProviderAccountError extends Error {}
@@ -104,6 +135,7 @@ const KEY_CHECK_INTERVAL_MS = 24 * 60 * 60_000;
 const KEY_CHECK_STARTUP_DELAY_MS = 30_000;
 const INVALID_EXPIRY = 'Enter the expiry date as YYYY-MM-DD';
 const INVALID_ALLOW = 'Each allowed call is a method (GET, POST, PUT, PATCH or DELETE) and a path such as /api/v4/projects/99/issues; * stands for one path segment';
+const INVALID_MCP_PATH = 'The MCP path starts with / and uses literal segments only, like /mcp (at most 200 characters)';
 const waitingForRefresh = () => ({ error: 'Waiting for relay to refresh the credential', fetchedAt: Date.now() });
 
 export class ProviderAccounts {
@@ -137,12 +169,13 @@ export class ProviderAccounts {
     return names;
   }
   /** A custom integration's route name, HTTPS base URL and token placement, checked against the relay's own routes. */
-  private customIntegration(input: any): { route: string; host: string; pathPrefix: string; auth: TokenAuth } {
+  private customIntegration(input: any): { route: string; host: string; pathPrefix: string; auth: TokenAuth; mcpPath?: string } {
     const route = typeof input.route === 'string' ? input.route.trim() : '';
     if (!validRouteName(route)) throw new ProviderAccountError('The route name uses lowercase letters, digits and dashes (2–40), starting with a letter');
     const relay = readRelayConfigs(this.options.clientsDirectory);
-    const taken = [relay.defaults, ...relay.clients].some((c: any) => c && (Object.hasOwn(c.providers || {}, route) || Object.hasOwn(c.services || {}, route)));
-    if (RESERVED_ROUTES.has(route) || taken) throw new ProviderAccountError(`/${route} is already a relay route; choose another name`);
+    let adminService = false;
+    try { adminService = Object.hasOwn(readMcpServiceRegistry(this.options.directory), route); } catch { /* An invalid registry defines no route. */ }
+    if (RESERVED_ROUTES.has(route) || routeDefined(relay, route) || adminService) throw new ProviderAccountError(`/${route} is already a relay route; choose another name`);
     let url: URL | undefined;
     try { url = new URL(String(input.baseUrl || '')); } catch { /* Reported below. */ }
     const pathPrefix = url ? url.pathname.replace(/\/+$/, '') : '';
@@ -152,7 +185,8 @@ export class ProviderAccounts {
     }
     if (!validTokenAuth(input.auth)) throw new ProviderAccountError('Choose how the token is sent: Bearer, a header name, Basic with a user name, or a query parameter name');
     const auth = input.auth.type === 'header' ? { type: 'header', name: input.auth.name } : input.auth;
-    return { route, host: url.hostname, pathPrefix, auth };
+    if (input.mcpPath !== undefined && !validMcpPath(input.mcpPath)) throw new ProviderAccountError(INVALID_MCP_PATH);
+    return { route, host: url.hostname, pathPrefix, auth, ...(input.mcpPath !== undefined ? { mcpPath: input.mcpPath } : {}) };
   }
   private async docker(args: string[]) { return (this.options.docker || execDocker)(args); }
   private attemptDirectory(id: string, root = this.root()) {
@@ -248,7 +282,7 @@ export class ProviderAccounts {
       const expiresAt = status?.providerExpiresAt ?? a.expiresAt;
       return { id: a.id, provider: a.provider, label: a.label, scope: a.scope, client: a.client, tier: a.tier, capacity: a.capacity, workspaceId: a.workspaceId, host: a.host, state,
         ...(a.scope === 'project' ? { project: a.project, containers: a.containers, allow: a.allow,
-          route: a.route, pathPrefix: a.pathPrefix, auth: a.auth } : {}),
+          route: a.route, pathPrefix: a.pathPrefix, auth: a.auth, mcpPath: a.mcpPath } : {}),
         ...(expiresAt ? { expiresAt, expirySource: status?.providerExpiresAt ? 'provider' : 'manual' } : {}),
         ...(status ? { keyCheck: status.keyCheck, keyCheckedAt: status.keyCheckedAt } : {}) };
     }
@@ -266,10 +300,27 @@ export class ProviderAccounts {
     } catch { /* Missing/corrupt credentials require login. */ }
     return { id: a.id, provider: a.provider, label: a.label, scope: a.scope, client: a.client, tier: a.tier, capacity: a.capacity, state };
   }
-  private snapshot(root: string) {
+  /** Installed state of each sign-in CLI in `harnessVolume`, or undefined when unknown. Read fresh per call so `harness.py` installs show up without restarting Box. */
+  private async loginHarnesses(): Promise<LoginHarnesses | undefined> {
+    const volume = this.options.harnessVolume;
+    if (!volume || !this.options.listStacks) return undefined;
+    let stacks: Array<{ path: string }>;
+    try { stacks = await this.options.listStacks(); } catch { return undefined; }
+    for (const stack of stacks) {
+      const harnesses = await readVolumeHarnesses(stack.path, volume);
+      if (!harnesses) continue;
+      return Object.fromEntries(
+        Object.entries(LOGIN_HARNESS_PACKAGES).map(([provider, harness]) => [provider, { harness, installed: Object.hasOwn(harnesses, harness) }]),
+      );
+    }
+    return undefined;
+  }
+  private async snapshot(root: string) {
     const accounts = readAccountRegistry(root).map((a: Account) => this.listing(root, a));
     const logins = this.attempts(root).flatMap(({ attempt }) => attempt ? [this.login(root, attempt)] : []);
-    return { accounts, logins, clients: this.clients().map(c => ({ name: c.name, isolation: c.isolation, patterns: c.patterns })) };
+    const loginHarnesses = await this.loginHarnesses();
+    return { accounts, logins, clients: this.clients().map(c => ({ name: c.name, isolation: c.isolation, patterns: c.patterns })),
+      ...(loginHarnesses ? { loginHarnesses } : {}) };
   }
   list() { return this.exclusive(async () => {
     await this.reconcile();
@@ -322,7 +373,7 @@ export class ProviderAccounts {
     const updated: Account = { ...account };
     if ('allow' in fields) {
       if (account.scope !== 'project') throw new ProviderAccountError('Allowed calls apply only to project keys');
-      if (!validAllowRules(fields.allow)) throw new ProviderAccountError(INVALID_ALLOW);
+      if (!validAllowRules(fields.allow, { allowEmpty: account.provider === 'custom' && account.mcpPath !== undefined })) throw new ProviderAccountError(INVALID_ALLOW);
       updated.allow = fields.allow as AllowRule[];
       // The instance may have gained or renamed containers since the key was saved.
       updated.containers = await this.projectContainers(account.project!);
@@ -401,6 +452,22 @@ export class ProviderAccounts {
       fromEnv = !!last && unquoteEnvValue(last[1]) === '1';
     } catch { /* No readable relay env: the defaults decide. */ }
     return fromEnv || defaults?.requireKnownClients === true;
+  }
+  /**
+   * The GitLab or GitHub project integration that serves this container for
+   * the repository's server, with its allowed calls, or undefined. Box's write
+   * requests use it only for calls those rules allow, as the relay does.
+   * `hostnames` are matched by container name (the part before the first dot).
+   */
+  codeHostIntegrationFor(hostnames: string | string[], repoHost: string): { provider: 'gitlab' | 'github'; label: string; host: string; key: string; allow: { method: string; path: string }[] } | undefined {
+    const root = this.root();
+    const containers = new Set((typeof hostnames === 'string' ? [hostnames] : hostnames).map(name => name.split('.')[0]));
+    const account = (readAccountRegistry(root) as Account[]).find(a => a.scope === 'project'
+      && (CODE_HOST_PROVIDERS as string[]).includes(a.provider) && a.host?.split(':')[0] === repoHost
+      && Array.isArray(a.containers) && a.containers.some(c => containers.has(c)));
+    const key = account ? this.key(root, account) : undefined;
+    if (!account?.host || !key || !Array.isArray(account.allow)) return undefined;
+    return { provider: account.provider as 'gitlab' | 'github', label: account.label, host: account.host, key, allow: account.allow };
   }
   /**
    * The code hosting account the relay serves to this container for the
@@ -523,8 +590,14 @@ export class ProviderAccounts {
   }
   async models(request?: typeof fetch) {
     return { models: await this.perAccount(this.modelsCache, MODELS_TTL_MS, async (a, root) => {
-      // Board reads API-key models from its own catalog, not from the account.
-      if (isKeyAccount(a)) return undefined;
+      // Only Anthropic API, OpenAI, Mistral and Gemini API keys report model lists; other key accounts stay absent.
+      if (isKeyAccount(a)) {
+        if (a.scope === 'project' || !KEY_MODEL_PROVIDERS.has(a.provider)) return undefined;
+        let key: string | undefined;
+        try { key = this.key(root, a); } catch { /* Missing key file: account is not connected. */ }
+        const headers = key ? keyModelHeaders(a.provider, key, a.workspaceId) : undefined;
+        return headers ? fetchAccountModels(a.provider, headers, request) : undefined;
+      }
       const access = this.access(root, a);
       return access ? fetchAccountModels(a.provider, access.headers, request, access.data) : waitingForRefresh();
     }) };
@@ -538,6 +611,11 @@ export class ProviderAccounts {
         !['shared', 'client'].includes(input.scope)) throw new Error('Choose a provider, label and account scope');
     if (input.expiresAt !== undefined) throw new ProviderAccountError('An expiry date applies only to API-key accounts');
     if (input.scope === 'client' && !this.clients().some(c => c.name === input.client)) throw new Error('Choose an existing relay client');
+    const loginHarnesses = await this.loginHarnesses();
+    const harness = loginHarnesses && Object.hasOwn(loginHarnesses, input.provider) ? loginHarnesses[input.provider] : undefined;
+    if (harness && !harness.installed) {
+      throw new ProviderAccountError(`The ${harness.harness} CLI is not installed in the sandbox harness volume. Install it (harness.py install ${harness.harness}) and connect again.`);
+    }
     // `accountId` signs an existing account in again; without it the login adds
     // an account, which shares the provider with any other account of that scope.
     const existing = input.accountId === undefined ? undefined
@@ -545,6 +623,11 @@ export class ProviderAccounts {
     if (input.accountId !== undefined && !existing) throw new ProviderAccountError('The account list changed; reload and try again');
     const active = this.attempts(root).flatMap(({ attempt }) => attempt ? [attempt] : []);
     if (existing && active.some(a => a.account.id === existing.id)) throw new ProviderAccountError('A login for this account is already open. Finish it or cancel it before starting another.');
+    // A second Connect for the same new account opens a second form whose callback
+    // fails the other's state check; finish or cancel the open one instead.
+    if (!existing && active.some(a => a.expiresAt > Date.now() && sameAccountTarget(input)(a.account) && a.account.label === input.label.trim())) {
+      throw new ProviderAccountError('A sign-in for this account is already open. Finish it or cancel it before starting another.');
+    }
     if (active.length >= 4) throw new ProviderAccountError('Four logins are already open. Finish or cancel one before starting another.');
     const id = crypto.randomUUID();
     const account: Account = { id: existing?.id || crypto.randomUUID(), credentialId: crypto.randomUUID(),
@@ -578,13 +661,14 @@ export class ProviderAccounts {
     }
     const project: ProjectRef | undefined = input.scope === 'project' ? input.project : undefined;
     // A custom integration's own route, base URL and token placement; presets fix them.
-    let custom: { route: string; host: string; pathPrefix: string; auth: TokenAuth } | undefined;
+    let custom: { route: string; host: string; pathPrefix: string; auth: TokenAuth; mcpPath?: string } | undefined;
     if (input.scope === 'project') {
       if (!INTEGRATION_PROVIDERS.includes(input.provider)) throw new ProviderAccountError('Choose GitLab, GitHub or another service');
       if (!validProjectRef(project)) throw new ProviderAccountError('Choose the project sandbox instance');
-      if (!validAllowRules(input.allow)) throw new ProviderAccountError(INVALID_ALLOW);
       if (input.provider === 'custom') custom = this.customIntegration(input);
-    } else if (['project', 'allow', 'route', 'baseUrl', 'auth'].some(key => input[key] !== undefined)) {
+      else if (input.mcpPath !== undefined) throw new ProviderAccountError('An MCP path applies only to a custom integration');
+      if (!validAllowRules(input.allow, { allowEmpty: custom?.mcpPath !== undefined })) throw new ProviderAccountError(INVALID_ALLOW);
+    } else if (['project', 'allow', 'route', 'baseUrl', 'auth', 'mcpPath'].some(key => input[key] !== undefined)) {
       throw new ProviderAccountError('Allowed calls apply only to project integrations');
     }
     if (!/^[\x21-\x7e]{8,4096}$/.test(apiKey)) throw new ProviderAccountError('Paste the API key');
@@ -631,7 +715,7 @@ export class ProviderAccounts {
       // replaced login, a replaced key is deleted: it is no rollback, only a stale secret.
       writeCredential(root, account.credentialId, { apiKey });
       atomic(path.join(root, 'accounts.json'), upsertAccount(accounts, account));
-      if (existing) { fs.rmSync(path.join(root, 'credentials', existing.credentialId + '.json'), { force: true }); this.keyStatus.delete(existing.credentialId); }
+      if (existing) { fs.rmSync(path.join(root, 'credentials', existing.credentialId + '.json'), { force: true }); this.modelsCache.delete(existing.credentialId); this.keyStatus.delete(existing.credentialId); }
       if (!custom) this.keyStatus.set(account.credentialId, { keyCheck: 'valid', keyCheckedAt: Date.now(), providerExpiresAt });
       if (project) this.options.onIntegrationsChanged?.();
       return { id: account.id, installed: true };
@@ -646,7 +730,7 @@ export class ProviderAccounts {
     const status = readPrivate(path.join(profile, 'status.json'));
     if (attempt.submitted || status.state !== 'waiting' || fs.existsSync(path.join(profile, 'input.json'))) throw new Error('Login is not waiting for input');
     const auth = authorization(attempt.account.provider, status.authorizationUrl);
-    if (attempt.account.provider === 'antigravity') validateCallback(auth, value);
+    if (attempt.account.provider === 'antigravity') antigravityResponse(auth, value);
     else if (attempt.account.provider !== 'anthropic' || typeof value !== 'string' || !/^[^\s]{1,4096}$/.test(value)) throw new Error('Invalid authorization code');
     atomic(path.join(dir, 'attempt.json'), { ...attempt, submitted: true });
     atomic(path.join(profile, 'input.json'), { value });
@@ -709,10 +793,10 @@ export function configuredProviderAccounts() {
     hostDirectory: process.env.PROVIDER_ACCOUNTS_HOST_DIR || process.env.PROVIDER_ACCOUNTS_DIR,
     clientsDirectory: process.env.PROVIDER_RELAY_CLIENTS_DIR || path.join(getEgressProxyDir(), 'relay-clients'),
     helperDirectory: toHostPath(path.join(getEgressProxyCodeDir(), 'provider-login')),
-    image: process.env.PROVIDER_LOGIN_IMAGE || 'carapa-bot:0.1.0', harnessVolume,
+    image: process.env.PROVIDER_LOGIN_IMAGE || 'carapa-bot:0.2.0', harnessVolume,
     network: process.env.PROVIDER_LOGIN_NETWORK || 'egress_proxy',
     uid: process.env.PROVIDER_LOGIN_UID || `${process.getuid?.() || 1000}:${process.getgid?.() || 1000}`,
-    proxy: process.env.PROVIDER_LOGIN_PROXY || 'http://squid:3128', projectContainers,
+    proxy: process.env.PROVIDER_LOGIN_PROXY || 'http://squid:3128', projectContainers, listStacks,
     relayEnvFile: path.join(getEgressProxyDir(), '.env'),
     // The relay's egress allowlist includes each integration's host.
     onIntegrationsChanged: scheduleNetworkPolicyReload });
