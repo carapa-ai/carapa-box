@@ -89,7 +89,8 @@ LABEL org.opencontainers.image.title="carapa-box" \
 # Preserve DHI's nonroot account; add its Docker supplementary group.
 COPY --from=build /etc/group /etc/group
 
-# Install lifecycle-hook tools with their package inventory intact. The matching
+# Install lifecycle-hook tools with their package inventory intact, and upgrade
+# the base's OpenSSL to the newest Alpine security release. The matching
 # builder's apk and libraries are mounted only for this step, not shipped.
 RUN --mount=from=bun-dev,source=/,target=/builder,ro \
     ["/builder/bin/busybox", "sh", "-ec", \
@@ -98,7 +99,7 @@ RUN --mount=from=bun-dev,source=/,target=/builder,ro \
     /bin/busybox ln -sf busybox /bin/sh; \
     LD_LIBRARY_PATH=/builder/usr/lib:/builder/lib /builder/sbin/apk \
     --keys-dir /builder/etc/apk/keys --repositories-file /builder/etc/apk/repositories \
-    add --no-cache busybox bash ca-certificates libstdc++ libgcc"]
+    add --no-cache --upgrade busybox bash ca-certificates libstdc++ libgcc libcrypto3 libssl3"]
 
 # Docker CLI + plugins; see docs/dhi-security-scan.md for scan coverage.
 COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker

@@ -48,6 +48,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - quick-install: the audit log folder belongs to the deploy user, Codex is routed through the relay, and the relay learns Box's port
 - `build.sh` stops with a clear message when the `.env` Compose needs is missing
 - Generated nginx proxy routes accept uploads up to 50 MB
+- Controller image: OpenSSL 3.5.10 (CVE-2026-107494, CVE-2026-124709) and cross-spawn 7.1.2 (CVE-2026-137197, CVE-2026-137198, CVE-2026-137199)
+
+### Known Issues
+- Controller image: the 3 HIGH findings of 0.1.0 remain; neither Buildx nor a Compose release ships the fixes yet
+- CarapaBot image: npm bundles tar 7.5.21 (16 HIGH); the fixes need tar 8, which breaks npm. The Debian packages have no findings with a fixed version
 
 ## [0.1.0] - 2026-11-22
 
