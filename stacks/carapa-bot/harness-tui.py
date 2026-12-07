@@ -28,7 +28,7 @@ NAMES = (
     'hermes', 'muse', 'omp', 'opencode', 'pi', 'playwright', 'prime-agent', 'vibe',
 )
 UNSUPPORTED_ALPINE = {'antigravity-acp', 'cursor', 'grok', 'muse', 'omp', 'vibe'}
-PINNED = {'playwright': '0.1.24', 'grok': '1.0.52', 'vibe': '3.1.0'}
+PINNED = {'playwright': '0.1.25', 'grok': '1.0.52', 'vibe': '3.1.0'}
 NPM = {
     'claude': '@anthropic-ai/claude-code', 'codex': '@openai/codex',
     'omp': '@oh-my-pi/pi-coding-agent', 'opencode': None,

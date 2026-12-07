@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Stopping or recreating the api-relay refuses new requests for about a minute at most instead of up to 15, and Box recreates a stale relay promptly
 - The CarapaBot CVE scan only reports findings; a scan that could not run is called out
 - The CarapaBot image no longer ships the Pi, Prime and OMP model lists
+- CarapaBot's browser runtime uses Playwright CLI 0.1.25 (`playwright-core` 1.66.0-alpha-2026-11-18); after moving to this image, run `harness.py update playwright` so the live browser viewer finds the matching version
 
 ### Fixed
 - Security: a sandbox refuses to start when its group folder was replaced by a symlink, and project mounts skip folders reached through a symlink

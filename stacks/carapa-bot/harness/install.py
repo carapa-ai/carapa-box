@@ -22,7 +22,7 @@ PACKAGES = {
 NAMES = (*PACKAGES, 'opencode', 'cursor', 'prime-agent', 'hermes',
          'antigravity', 'antigravity-acp', 'muse', 'vibe')
 # Mistral Vibe (mistral-vibe on PyPI): glibc-only native wheel, ACP via `vibe-acp`.
-PINNED = {'playwright': '0.1.24', 'grok': '1.0.52', 'vibe': '3.1.0'}
+PINNED = {'playwright': '0.1.25', 'grok': '1.0.52', 'vibe': '3.1.0'}
 # Community ACP bridge for Muse Code (Apache-2.0); adapter-tested at this version.
 MUSE_ACP_VERSION = '0.13.1'
 

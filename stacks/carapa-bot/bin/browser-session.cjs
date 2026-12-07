@@ -13,7 +13,7 @@ if (!process.env.CARAPA_HARNESS_SNAPSHOT && fs.existsSync('/opt/carapa-harness/b
     [process.execPath, ...process.argv.slice(1)], { stdio: 'inherit' });
   process.exit(result.status ?? 1);
 }
-const PLAYWRIGHT_VERSION = '1.66.0-alpha-1794252756000';
+const PLAYWRIGHT_VERSION = '1.66.0-alpha-2026-11-18';
 const sessionKeys = new Set(['PLAYWRIGHT_DAEMON_SESSION_DIR', 'PLAYWRIGHT_DAEMON_SOCKETS_DIR',
   'PLAYWRIGHT_CLI_SESSION', 'PLAYWRIGHT_SERVER_REGISTRY', 'PLAYWRIGHT_SOCKETS_DIR',
   'PWTEST_DAEMON_SESSION_DIR', 'PWTEST_SOCKETS_DIR', 'PWTEST_SERVER_REGISTRY']);

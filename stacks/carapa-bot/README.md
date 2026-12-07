@@ -113,7 +113,7 @@ not by the installer. Unspecified package versions resolve upstream stable/defau
 Cursor, Prime and Muse Code use their upstream installers and support `latest` only.
 Muse also installs the community `@brokkai/muse-acp` bridge pinned at **0.13.1** (glibc only).
 Grok Build is adapter-tested at **1.0.52** (glibc only), Mistral Vibe at **3.1.0** (glibc only).
-Playwright is adapter-tested at **0.1.24**; changing these pins requires updating and testing the
+Playwright is adapter-tested at **0.1.25**; changing these pins requires updating and testing the
 shipped installer. Antigravity ACP (the Antigravity CLI) is not pinned: it installs the latest GitHub
 release, verified against the SHA-256 GitHub publishes for it.
 
@@ -846,8 +846,8 @@ the selected page ID in its private session directory; attached viewers follow
 it, and viewer tab controls update the daemon before acknowledging the action.
 Reconnecting also restores the daemon's current tab instead of choosing tab 0.
 
-The embedded frontend and backend are version-matched: `@playwright/cli@0.1.24`
-uses `playwright-core@1.66.0-alpha-1794252756000`. The viewer fails explicitly on a
+The embedded frontend and backend are version-matched: `@playwright/cli@0.1.25`
+uses `playwright-core@1.66.0-alpha-2026-11-18`. The viewer fails explicitly on a
 version mismatch. Update Board's vendored dashboard when changing this pin.
 Upstream private registry environment variables are contained in
 `bin/browser-session.cjs`.
